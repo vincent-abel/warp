@@ -157,6 +157,273 @@ static struct wmap  W_map[MAX_MAPS];
 struct wosd { uint32_t hroot, hobj; void *va; size_t len; };
 static struct wosd W_osd[MAX_MAPS];
 
+struct lbuf {
+	uint8_t *p;
+	uint32_t len;
+};
+
+/* ------------------------------------------------------- VRAM accounting
+ *
+ * The quota is per VM: every worker publishes the video memory its guest
+ * process holds in a page shared with the main process (mapped before any
+ * fork), and checks the VM total before each allocation. Requests are
+ * handled one at a time for the whole VM, so check and update cannot race.
+ *
+ * What counts: video memory objects (NV01_MEMORY_LOCAL_USER), which is
+ * where cudaMalloc and model weights live. Memory RM allocates on its own
+ * for channels, contexts and page tables is not counted (tens of MiB).
+ *
+ * To know what a free releases, each worker keeps the tree of the objects
+ * its guest process created: freeing an object frees its children, and a
+ * dup shares the memory of its source until the last handle is gone.
+ */
+struct vram_shared {
+	uint64_t quota;                 /* bytes, 0 = no quota */
+	uint64_t used[MAX_WORKERS];     /* bytes held by each worker */
+};
+static struct vram_shared *g_vram;
+static int W_slot;                      /* this worker's index in used[] */
+
+struct wobj { uint32_t client, parent, handle; int grp; };
+struct wgrp { uint64_t bytes; uint32_t refs; };
+static struct wobj *W_obj;
+static size_t W_nobj, W_capobj;
+static struct wgrp *W_grp;
+static size_t W_ngrp;
+static uint64_t W_vram;
+
+static uint64_t vm_vram(void)
+{
+	uint64_t sum = 0;
+
+	for (int i = 0; i < MAX_WORKERS; i++)
+		sum += __atomic_load_n(&g_vram->used[i], __ATOMIC_RELAXED);
+	return sum;
+}
+
+static void vram_publish(void)
+{
+	__atomic_store_n(&g_vram->used[W_slot], W_vram, __ATOMIC_RELAXED);
+	logmsg(2, "VRAM: guest process %llu MiB, VM %llu MiB", (unsigned long long)(W_vram >> 20),
+	       (unsigned long long)(vm_vram() >> 20));
+}
+
+static int grp_new(uint64_t bytes)
+{
+	size_t g = 0;
+
+	while (g < W_ngrp && W_grp[g].refs)
+		g++;
+	if (g == W_ngrp) {
+		struct wgrp *n = realloc(W_grp, (W_ngrp + 64) * sizeof(*n));
+
+		if (!n)
+			return -1;
+		memset(n + W_ngrp, 0, 64 * sizeof(*n));
+		W_grp = n;
+		W_ngrp += 64;
+	}
+	W_grp[g] = (struct wgrp){ .bytes = bytes, .refs = 0 };
+	W_vram += bytes;
+	vram_publish();
+	return (int)g;
+}
+
+static void grp_put(int g)
+{
+	if (g < 0 || --W_grp[g].refs)
+		return;
+	W_vram -= W_grp[g].bytes;
+	W_grp[g].bytes = 0;
+	vram_publish();
+}
+
+static struct wobj *obj_find(uint32_t client, uint32_t handle)
+{
+	for (size_t i = 0; i < W_nobj; i++)
+		if (W_obj[i].client == client && W_obj[i].handle == handle)
+			return &W_obj[i];
+	return NULL;
+}
+
+static void obj_add(uint32_t client, uint32_t parent, uint32_t handle, int grp)
+{
+	if (W_nobj == W_capobj) {
+		size_t cap = W_capobj ? W_capobj * 2 : 1024;
+		struct wobj *n = realloc(W_obj, cap * sizeof(*n));
+
+		if (!n) {
+			/* Out of host memory: keep the bytes counted rather than lose them. */
+			logmsg(0, "VRAM accounting: object table full");
+			return;
+		}
+		W_obj = n;
+		W_capobj = cap;
+	}
+	W_obj[W_nobj++] = (struct wobj){ client, parent, handle, grp };
+	if (grp >= 0)
+		W_grp[grp].refs++;
+}
+
+/* RM_FREE of (client, handle): the object and everything below it. */
+static void obj_free(uint32_t client, uint32_t handle)
+{
+	uint32_t *dead = NULL;
+	size_t ndead = 0, cap = 0, k = 0;
+	bool changed = true;
+
+	/* Handles of the subtree, collected breadth first. */
+	while (changed) {
+		changed = false;
+		for (size_t i = 0; i < W_nobj; i++) {
+			struct wobj *o = &W_obj[i];
+			bool in = false;
+
+			if (o->client != client)
+				continue;
+			if (handle == client || o->handle == handle) {
+				in = true;
+			} else {
+				for (size_t d = 0; d < ndead && !in; d++)
+					in = o->parent == dead[d];
+			}
+			if (!in)
+				continue;
+			for (size_t d = 0; d < ndead && in; d++)
+				in = dead[d] != o->handle;
+			if (!in)
+				continue;
+			if (ndead == cap) {
+				uint32_t *n = realloc(dead, (cap ? cap * 2 : 16) * sizeof(*n));
+
+				if (!n)
+					break;
+				dead = n;
+				cap = cap ? cap * 2 : 16;
+			}
+			dead[ndead++] = o->handle;
+			changed = handle != client;   /* a whole client needs one pass */
+		}
+	}
+	for (size_t i = 0; i < W_nobj; i++) {
+		struct wobj *o = &W_obj[i];
+		bool gone = false;
+
+		for (size_t d = 0; o->client == client && d < ndead && !gone; d++)
+			gone = dead[d] == o->handle;
+		if (gone)
+			grp_put(o->grp);
+		else
+			W_obj[k++] = *o;
+	}
+	W_nobj = k;
+	free(dead);
+}
+
+/* Video memory an allocation would add (0 if none), from what RM reads. */
+static uint64_t vram_request(const struct nvpv_rmsg *m, const uint8_t *mainb, uint32_t mlen,
+			     const struct lbuf *aux)
+{
+	if (m->cmd == NVPV_NV_ESC_RM_ALLOC) {
+		bool v21 = mlen == NVPV_SZ_NVOS21_PARAMETERS;
+		uint32_t cls = rd32(mainb + (v21 ? NVPV_OFF_NVOS21_PARAMETERS_hClass :
+						     NVPV_OFF_NVOS64_PARAMETERS_hClass));
+		uint32_t poff = v21 ? NVPV_OFF_NVOS21_PARAMETERS_pAllocParms :
+				      NVPV_OFF_NVOS64_PARAMETERS_pAllocParms;
+
+		if (cls != NVPV_NV01_MEMORY_LOCAL_USER)
+			return 0;
+		for (uint32_t i = 0; i < m->naux; i++) {
+			uint32_t attr;
+
+			if (m->aux[i].parent != NVPV_AUX_PARENT_MAIN || m->aux[i].ptr_off != poff ||
+			    aux[i].len != NVPV_SZ_NV_MEMORY_ALLOCATION_PARAMS)
+				continue;
+			attr = rd32(aux[i].p + NVPV_OFF_NV_MEMORY_ALLOCATION_PARAMS_attr);
+			if (((attr >> NVPV_NVOS32_ATTR_LOCATION_SHIFT) & NVPV_NVOS32_ATTR_LOCATION_MASK) ==
+			    NVPV_NVOS32_ATTR_LOCATION_PCI)
+				return 0;   /* system memory */
+			return rd64(aux[i].p + NVPV_OFF_NV_MEMORY_ALLOCATION_PARAMS_size);
+		}
+		return 0;
+	}
+	if (m->cmd == NVPV_NV_ESC_RM_ALLOC_MEMORY &&
+	    rd32(mainb + NVPV_OFF_NVOS02FD_hClass) == NVPV_NV01_MEMORY_LOCAL_USER)
+		return rd64(mainb + NVPV_OFF_NVOS02FD_limit) + 1;
+	return 0;
+}
+
+/* After a successful call: record the objects it created or freed. */
+static void vram_track(const struct nvpv_rmsg *m, const uint8_t *mainb, uint32_t mlen,
+		       const struct lbuf *aux, uint64_t want)
+{
+	int grp = -1;
+
+	switch (m->cmd) {
+	case NVPV_NV_ESC_RM_ALLOC: {
+		bool v21 = mlen == NVPV_SZ_NVOS21_PARAMETERS;
+		uint32_t cls = rd32(mainb + (v21 ? NVPV_OFF_NVOS21_PARAMETERS_hClass :
+						     NVPV_OFF_NVOS64_PARAMETERS_hClass));
+		uint32_t h = rd32(mainb + (v21 ? NVPV_OFF_NVOS21_PARAMETERS_hObjectNew :
+						   NVPV_OFF_NVOS64_PARAMETERS_hObjectNew));
+
+		if (rd32(mainb + (v21 ? NVPV_OFF_NVOS21_PARAMETERS_status :
+				       NVPV_OFF_NVOS64_PARAMETERS_status)))
+			return;
+		if (cls == NVPV_NV01_ROOT || cls == NVPV_NV01_ROOT_NON_PRIV ||
+		    cls == NVPV_NV01_ROOT_CLIENT) {
+			obj_add(h, h, h, -1);
+			return;
+		}
+		if (want) {
+			/* RM returns the size it actually allocated. */
+			uint64_t got = vram_request(m, mainb, mlen, aux);
+
+			grp = grp_new(got > want ? got : want);
+		}
+		obj_add(rd32(mainb + (v21 ? NVPV_OFF_NVOS21_PARAMETERS_hRoot :
+					    NVPV_OFF_NVOS64_PARAMETERS_hRoot)),
+			rd32(mainb + (v21 ? NVPV_OFF_NVOS21_PARAMETERS_hObjectParent :
+					    NVPV_OFF_NVOS64_PARAMETERS_hObjectParent)), h, grp);
+		return;
+	}
+	case NVPV_NV_ESC_RM_ALLOC_MEMORY:
+		if (rd32(mainb + NVPV_OFF_NVOS02FD_status))
+			return;
+		if (want)
+			grp = grp_new(want);
+		obj_add(rd32(mainb + NVPV_OFF_NVOS02FD_hRoot),
+			rd32(mainb + NVPV_OFF_NVOS02FD_hObjectParent),
+			rd32(mainb + NVPV_OFF_NVOS02FD_hObjectNew), grp);
+		return;
+	case NVPV_NV_ESC_RM_ALLOC_OBJECT:
+		if (rd32(mainb + NVPV_OFF_NVOS05_PARAMETERS_status))
+			return;
+		obj_add(rd32(mainb + NVPV_OFF_NVOS05_PARAMETERS_hRoot),
+			rd32(mainb + NVPV_OFF_NVOS05_PARAMETERS_hObjectParent),
+			rd32(mainb + NVPV_OFF_NVOS05_PARAMETERS_hObjectNew), -1);
+		return;
+	case NVPV_NV_ESC_RM_DUP_OBJECT: {
+		const struct wobj *src;
+
+		if (rd32(mainb + NVPV_OFF_NVOS55_PARAMETERS_status))
+			return;
+		src = obj_find(rd32(mainb + NVPV_OFF_NVOS55_PARAMETERS_hClientSrc),
+			       rd32(mainb + NVPV_OFF_NVOS55_PARAMETERS_hObjectSrc));
+		obj_add(rd32(mainb + NVPV_OFF_NVOS55_PARAMETERS_hClient),
+			rd32(mainb + NVPV_OFF_NVOS55_PARAMETERS_hParent),
+			rd32(mainb + NVPV_OFF_NVOS55_PARAMETERS_hObject), src ? src->grp : -1);
+		return;
+	}
+	case NVPV_NV_ESC_RM_FREE:
+		if (rd32(mainb + NVPV_OFF_NVOS00_PARAMETERS_status))
+			return;
+		obj_free(rd32(mainb + NVPV_OFF_NVOS00_PARAMETERS_hRoot),
+			 rd32(mainb + NVPV_OFF_NVOS00_PARAMETERS_hObjectOld));
+		return;
+	}
+}
+
 /* Maps the guest pages listed in gpa[] at a fresh address of this worker,
  * merging physically contiguous runs into one mapping. */
 static void *osd_map(const uint64_t *gpa, size_t n)
@@ -433,10 +700,6 @@ static int expected_ptrs(uint32_t node, uint32_t nr, const uint8_t *main, uint32
 
 /* ------------------------------------------------------ ioctl: execution */
 
-struct lbuf {
-	uint8_t *p;
-	uint32_t len;
-};
 
 static int w_ioctl(struct nvpv_rmsg *m)
 {
@@ -448,8 +711,8 @@ static int w_ioctl(struct nvpv_rmsg *m)
 	int npf, ret = 0, evt_aux = -1, osd_aux = -1;
 	void *osd_va = NULL;
 	size_t osd_len = 0;
-	uint64_t evt_sid = 0;
-	bool is_uvm;
+	uint64_t evt_sid = 0, vram_want = 0;
+	bool is_uvm, over_quota = false;
 
 	if (!s)
 		return -EBADF;
@@ -591,6 +854,19 @@ static int w_ioctl(struct nvpv_rmsg *m)
 		goto out;
 	}
 
+	/* With a quota, VID_HEAP_CONTROL may not allocate: its allocations are
+	 * not counted. CUDA does not use it (it allocates with RM_ALLOC). */
+	if (!is_uvm && m->cmd == NVPV_NV_ESC_RM_VID_HEAP_CONTROL && g_vram->quota) {
+		uint32_t fn = rd32(mainb.p + NVPV_OFF_NVOS32_PARAMETERS_function);
+
+		if (fn != NVPV_NVOS32_FUNCTION_INFO && fn != NVPV_NVOS32_FUNCTION_FREE &&
+		    fn != NVPV_NVOS32_FUNCTION_GET_MEM_ALIGNMENT) {
+			logmsg(0, "refused: VID_HEAP_CONTROL function %u (VRAM quota set)", fn);
+			ret = -EPERM;
+			goto out;
+		}
+	}
+
 	/* UVM_INITIALIZE: no pageable memory access (HMM/ATS). Otherwise the
 	 * GPU, driven by the guest, could fault in any page of this worker. */
 	if (is_uvm && m->cmd == NVPV_UVM_INITIALIZE)
@@ -715,8 +991,28 @@ static int w_ioctl(struct nvpv_rmsg *m)
 		wr32(mainb.p + off, (uint32_t)t->fd);
 	}
 
-	/* ---- 5. The real ioctl */
-	if (is_uvm) {
+	/* ---- 5. The real ioctl, unless it would take the VM over its quota:
+	 * then RM's own "out of memory" goes back, as from a full GPU. */
+	vram_want = is_uvm ? 0 : vram_request(m, mainb.p, mainb.len, aux);
+	if (vram_want && g_vram->quota) {
+		uint64_t need = (vram_want + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+		uint64_t used = vm_vram();
+
+		if (used + need > g_vram->quota) {
+			logmsg(0, "VRAM quota: %llu MiB requested, %llu of %llu MiB used: refused",
+			       (unsigned long long)(need >> 20), (unsigned long long)(used >> 20),
+			       (unsigned long long)(g_vram->quota >> 20));
+			wr32(mainb.p + (m->cmd == NVPV_NV_ESC_RM_ALLOC_MEMORY ? NVPV_OFF_NVOS02FD_status :
+					mainb.len == NVPV_SZ_NVOS21_PARAMETERS ?
+						NVPV_OFF_NVOS21_PARAMETERS_status :
+						NVPV_OFF_NVOS64_PARAMETERS_status),
+			     NVPV_NV_ERR_NO_MEMORY);
+			over_quota = true;
+		}
+	}
+	if (over_quota) {
+		ret = 0;
+	} else if (is_uvm) {
 		ret = ioctl(s->fd, m->cmd, mainb.p) < 0 ? -errno : 0;
 		if (!ret && m->cmd == NVPV_UVM_PAGEABLE_MEM_ACCESS)
 			mainb.p[NVPV_OFF_UVM_PAGEABLE_MEM_ACCESS_PARAMS_pageableMemAccess] = 0;
@@ -800,6 +1096,8 @@ static int w_ioctl(struct nvpv_rmsg *m)
 	    !rd32(mainb.p + NVPV_OFF_NVOS00_PARAMETERS_status))
 		osd_freed(rd32(mainb.p + NVPV_OFF_NVOS00_PARAMETERS_hRoot),
 			  rd32(mainb.p + NVPV_OFF_NVOS00_PARAMETERS_hObjectOld));
+	if (!ret && !is_uvm && !over_quota)
+		vram_track(m, mainb.p, mainb.len, aux, vram_want);
 
 	if (!ret) {
 		memcpy(S.heap + m->arg_off, mainb.p, mainb.len);
@@ -886,12 +1184,13 @@ static void worker_sandbox(void)
 	close(rfd);
 }
 
-static void worker_main(int sock, uint32_t tgid)
+static void worker_main(int sock, uint32_t tgid, int slot)
 {
 	struct nvpv_rmsg m;
 
 	prctl(PR_SET_PDEATHSIG, SIGKILL);
 	prctl(PR_SET_NAME, "nvpv-worker");
+	W_slot = slot;
 	worker_sandbox();
 	logmsg(1, "worker for guest process %u", tgid);
 
@@ -938,6 +1237,7 @@ static void worker_stop(int i)
 	waitpid(M_w[i].pid, NULL, 0);
 	logmsg(1, "worker of guest process %u stopped", M_w[i].tgid);
 	memset(&M_w[i], 0, sizeof(M_w[i]));
+	__atomic_store_n(&g_vram->used[i], 0, __ATOMIC_RELAXED);   /* its memory is freed */
 	for (int k = 0; k < MAX_SESSIONS; k++)
 		if (M_s[k].id && M_s[k].worker == i)
 			memset(&M_s[k], 0, sizeof(M_s[k]));
@@ -969,7 +1269,7 @@ static int worker_get(uint32_t tgid)
 		for (int i = 0; i < MAX_WORKERS; i++)
 			if (M_w[i].pid)
 				close(M_w[i].sock);
-		worker_main(sv[1], tgid);
+		worker_main(sv[1], tgid, free_slot);
 	}
 	close(sv[1]);
 	M_w[free_slot] = (struct worker){ .tgid = tgid, .pid = pid, .sock = sv[0] };
@@ -1140,7 +1440,9 @@ static void usage(const char *argv0)
 		"  --gpu-minor  host /dev/nvidiaN exposed as the guest's /dev/nvidia0 (0)\n"
 		"  --guest-ram  QEMU guest RAM file (memory-backend-file,share=on): needed\n"
 		"               for CUDA, which lets the GPU access its process memory\n"
-		"  --guest-ram-low  MiB of RAM below 4 GiB (default: all of it)\n",
+		"  --guest-ram-low  MiB of RAM below 4 GiB (default: all of it)\n"
+		"  --vram-quota SIZE  most video memory the VM may hold, in MiB or with a\n"
+		"               K/M/G suffix (default: no quota)\n",
 		argv0);
 }
 
@@ -1152,6 +1454,7 @@ int main(int argc, char **argv)
 		{ "gpu-minor", required_argument, NULL, 'g' },
 		{ "guest-ram", required_argument, NULL, 'r' },
 		{ "guest-ram-low", required_argument, NULL, 'l' },
+		{ "vram-quota", required_argument, NULL, 'q' },
 		{ "verbose", no_argument, NULL, 'v' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -1162,15 +1465,27 @@ int main(int argc, char **argv)
 	int efd, opt;
 
 	const char *ram_path = NULL;
-	uint64_t ram_low = 0;
+	uint64_t ram_low = 0, quota = 0;
 
-	while ((opt = getopt_long(argc, argv, "u:U:g:r:l:v", opts, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "u:U:g:r:l:q:v", opts, NULL)) != -1) {
 		switch (opt) {
 		case 'u': snprintf(att.uuid, sizeof(att.uuid), "%s", optarg); break;
 		case 'U': user = optarg; break;
 		case 'g': g_gpu_minor = atoi(optarg); break;
 		case 'r': ram_path = optarg; break;
 		case 'l': ram_low = strtoull(optarg, NULL, 0) << 20; break;
+		case 'q': {
+			char *end;
+			uint64_t v = strtoull(optarg, &end, 0);
+
+			switch (*end) {
+			case 'K': case 'k': quota = v << 10; break;
+			case 'G': case 'g': quota = v << 30; break;
+			case 'M': case 'm': case '\0': quota = v << 20; break;
+			default: usage(argv[0]); return 2;
+			}
+			break;
+		}
 		case 'v': g_verbose++; break;
 		default: usage(argv[0]); return 2;
 		}
@@ -1232,6 +1547,16 @@ int main(int argc, char **argv)
 		logmsg(0, "guest RAM: %s, %llu MiB (%llu below 4 GiB)", ram_path,
 		       (unsigned long long)(g_ram_size >> 20), (unsigned long long)(g_ram_low >> 20));
 	}
+	/* Shared with the workers, which are forked later. */
+	g_vram = mmap(NULL, sizeof(*g_vram), PROT_READ | PROT_WRITE,
+		      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (g_vram == MAP_FAILED) {
+		perror("mmap vram");
+		return 1;
+	}
+	g_vram->quota = quota;
+	if (quota)
+		logmsg(0, "VRAM quota: %llu MiB", (unsigned long long)(quota >> 20));
 	if (user && drop_privileges(user))
 		return 1;
 

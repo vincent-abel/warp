@@ -201,9 +201,22 @@ What the daemon enforces:
   - Landlock: a worker can open only `/dev/nvidiactl`, `/dev/nvidiaN` and `/dev/nvidia-uvm`, cannot use TCP, and cannot signal processes outside its sandbox.
 - **No guest-visible host addresses:** worker addresses are restored before the reply, and NUMA physical addresses are zeroed.
 
+VRAM quota (`--vram-quota`):
+
+- **Accounting.** Each worker keeps the tree of the RM objects its guest process created. Freeing an object frees its children, a dup shares the memory of its source, and a process that exits gives everything back.
+- **Shared total.** Workers publish their video memory in a page shared with the main process, so the quota covers the whole VM.
+- **What is counted:** `NV01_MEMORY_LOCAL_USER` objects. Allocations explicitly placed in system memory are not counted.
+- **Over the quota:** the daemon answers with RM's own `NV_ERR_NO_MEMORY` without calling the driver, so CUDA sees an ordinary out-of-memory error.
+- **`VID_HEAP_CONTROL`:** with a quota set, it can only query and free. CUDA does not allocate through it.
+- **Test** (`QUOTA_TEST=1`, `tests/vm/guest/quota.sh`). With a 4096 MiB quota:
+  - one process gets 3840 MiB (the rest is its CUDA context);
+  - a second run gets the same 3840 MiB back;
+  - with 2048 MiB held by another process, a process gets 1600 MiB.
+- **Under load:** basalt, with its model, runs unchanged under a 14 GiB quota. It holds 13.4 GiB.
+
 How it is tested: `tests/vm/probe.c` plays a hostile guest. The guest driver's `host_policy_test=1` makes it forward the calls it would normally refuse, and each one must come back `EPERM` from the daemon. The method that found these paths: list every user copy (`rmapiParamsCopyIn`, `CopyUser`, `copy_from_user`, `os_lock_user_pages`) in the RM and UVM sources of the pinned version, and match it against the daemon's policy.
 
 Not covered yet:
 
-- VRAM and GPU-time quotas: a guest can still allocate all free video memory.
+- GPU-time quotas: a guest's kernels share the GPU with the host's under the driver's normal scheduling.
 - Asynchronous error events (`poll()`).

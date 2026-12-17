@@ -1,6 +1,7 @@
 #!/bin/sh
 # Boots the test VM (run as root, after host-up.sh). M0: device and relay,
 # M1: nvidia-smi, M2: CUDA vecadd. M3=1 also runs the Basalt server and par.sh.
+# QUOTA_TEST=1 fills the VRAM up to VRAM_QUOTA (host-up.sh must use the same).
 # PIN_FIRST=n pins vCPU i to host core n+i. The VM sees the host's root
 # filesystem read-only over virtiofs, so it loads NVIDIA's userspace from disk.
 . "$(dirname "$(readlink -f "$0")")/common.sh"
@@ -9,6 +10,7 @@ rm -f "$WORK"/vfs.sock*
 $VIRTIOFSD --socket-path="$WORK/vfs.sock" --shared-dir=/ --readonly --sandbox=chroot --seccomp=none --cache=auto > "$WORK/virtiofsd.log" 2>&1 </dev/null &
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -S "$WORK/vfs.sock" ] && break; sleep 0.5; done
 APPEND="console=ttyS0 rdinit=/init panic=-1 module_blacklist=nvidia,nvidia_uvm,nvidia_drm,nvidia_modeset loglevel=4"
+[ "$QUOTA_TEST" = 1 ] && APPEND="$APPEND warp_quota=$VRAM_QUOTA"
 [ "$M3" = 1 ] && APPEND="$APPEND warp_m3 warp_engine=$ENGINE_DIR warp_modeldir=$MODEL_DIR warp_model=$MODEL_FILE warp_alias=$MODEL_ALIAS"
 if [ -n "$PIN_FIRST" ]; then
 	(	for i in $(seq 1 80); do

@@ -34,7 +34,8 @@ The VM reaches about 85–90 % of the host's speed with the same number of CPU t
 - **Same version everywhere:** the host NVIDIA driver, the generated ABI header and the NVIDIA userspace in the VM must be the exact same version.
 - **Not supported:** managed memory (`cudaMallocManaged`), CUDA IPC between processes, `fork()` after CUDA is initialised, and passing NVIDIA file descriptors between guest processes.
 - **Not tested:** `cudaHostRegister`, Vulkan and graphics.
-- **Security:** the daemon treats the guest as hostile. See "Security model" in `src/relay/README.md`. Run the workers as a dedicated user (`--user`), not your desktop account. There is no VRAM quota yet.
+- **Security:** the daemon treats the guest as hostile. See "Security model" in `src/relay/README.md`. Run the workers as a dedicated user (`--user`), not your desktop account.
+- **VRAM quota:** `--vram-quota 12G` caps the video memory a VM can hold, across all its processes. Past the quota, CUDA gets an ordinary out-of-memory error, as on a full GPU, and the host desktop keeps the rest. The quota counts video memory objects (what `cudaMalloc` and model weights use). It does not count the small amount the driver allocates for channels and contexts (tens of MiB per process).
 - **No asynchronous GPU error events yet:** `poll()` on the device always reports "nothing pending".
 - **One relay request at a time per VM:** this only affects setup calls, not GPU execution.
 
@@ -75,7 +76,7 @@ The VM's RAM lives in a shared file that both QEMU and the daemon open, so the G
 
 ```bash
 sudo truncate -s 16G <ram-file>        # for example a file on /dev/shm
-sudo ./src/relay/daemon/nv_relay_daemon --uuid $UUID --guest-ram <ram-file> --guest-ram-low 2048 --user <user>
+sudo ./src/relay/daemon/nv_relay_daemon --uuid $UUID --guest-ram <ram-file> --guest-ram-low 2048 --user <user> [--vram-quota 12G]
 ```
 
 `--guest-ram-low` is the amount of RAM, in MiB, that QEMU places below 4 GiB. On the `q35` machine with more than 2.75 GiB of RAM it is 2048. `--user` runs the workers as an unprivileged user: pick a dedicated one. Add `-v` for logs.
@@ -112,6 +113,7 @@ cp tests/vm/warp-test.conf tests/vm/warp-test.local.conf    # then set your valu
 tests/vm/mkinitrd.sh
 tests/vm/host-up.sh
 sudo tests/vm/run-vm.sh            # M3=1 adds the LLM benchmark, PIN_FIRST=n pins the vCPUs
+# VRAM quota test: VRAM_QUOTA=4096 for both host-up.sh and run-vm.sh, plus QUOTA_TEST=1 for run-vm.sh
 tests/vm/host-down.sh
 ```
 

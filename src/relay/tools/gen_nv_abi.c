@@ -17,6 +17,12 @@
 #include "nv-ioctl-numa.h"
 #include "nv-unix-nvos-params-wrappers.h"
 #include "class/cl0071.h"
+#include "class/cl0000.h"
+#include "class/cl0001.h"
+#include "class/cl0040.h"
+#include "class/cl0041.h"
+#include "nvstatus.h"
+#include "nvmisc.h"
 #include "class/cl003f.h"
 #include "class/cl0076.h"
 #include "class/cl84a0.h"
@@ -163,6 +169,41 @@ int main(void)
 	OFF(NVOS64_PARAMETERS, status);
 	SZ(RS_ACCESS_MASK);
 	PX("NVPV_NVOS64_FLAGS_FINN_SERIALIZED", NVOS64_FLAGS_FINN_SERIALIZED);
+	printf("\n");
+
+	printf("/* ---- Object tree (VRAM accounting): handles of alloc, free, dup */\n");
+	OFF(NVOS21_PARAMETERS, hRoot);
+	OFF(NVOS21_PARAMETERS, hObjectParent);
+	OFF(NVOS21_PARAMETERS, hObjectNew);
+	OFF(NVOS64_PARAMETERS, hRoot);
+	OFF(NVOS64_PARAMETERS, hObjectParent);
+	OFF(NVOS64_PARAMETERS, hObjectNew);
+	OFF(NVOS05_PARAMETERS, hRoot);
+	OFF(NVOS05_PARAMETERS, hObjectParent);
+	OFF(NVOS05_PARAMETERS, hObjectNew);
+	OFF(NVOS05_PARAMETERS, status);
+	OFF(NVOS55_PARAMETERS, hClient);
+	OFF(NVOS55_PARAMETERS, hParent);
+	OFF(NVOS55_PARAMETERS, hObject);
+	OFF(NVOS55_PARAMETERS, hClientSrc);
+	OFF(NVOS55_PARAMETERS, hObjectSrc);
+	OFF(NVOS55_PARAMETERS, status);
+	P("NVPV_OFF_NVOS02FD_hObjectParent", offsetof(nv_ioctl_nvos02_parameters_with_fd, params.hObjectParent));
+	PX("NVPV_NV01_ROOT", NV01_ROOT);
+	PX("NVPV_NV01_ROOT_NON_PRIV", NV01_ROOT_NON_PRIV);
+	PX("NVPV_NV01_ROOT_CLIENT", NV01_ROOT_CLIENT);
+	/* Video memory objects: what the VRAM quota counts. */
+	PX("NVPV_NV01_MEMORY_LOCAL_USER", NV01_MEMORY_LOCAL_USER);
+	SZ(NV_MEMORY_ALLOCATION_PARAMS);
+	OFF(NV_MEMORY_ALLOCATION_PARAMS, attr);
+	OFF(NV_MEMORY_ALLOCATION_PARAMS, size);
+	P("NVPV_NVOS32_ATTR_LOCATION_SHIFT", DRF_SHIFT(NVOS32_ATTR_LOCATION));
+	P("NVPV_NVOS32_ATTR_LOCATION_MASK", DRF_MASK(NVOS32_ATTR_LOCATION));
+	PX("NVPV_NVOS32_ATTR_LOCATION_PCI", NVOS32_ATTR_LOCATION_PCI);
+	P("NVPV_NVOS32_FUNCTION_INFO", NVOS32_FUNCTION_INFO);
+	P("NVPV_NVOS32_FUNCTION_FREE", NVOS32_FUNCTION_FREE);
+	P("NVPV_NVOS32_FUNCTION_GET_MEM_ALIGNMENT", NVOS32_FUNCTION_GET_MEM_ALIGNMENT);
+	PX("NVPV_NV_ERR_NO_MEMORY", NV_ERR_NO_MEMORY);
 	printf("\n");
 
 	printf("/* ---- ALLOC_MEMORY (NVOS02 + fd) */\n");

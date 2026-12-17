@@ -14,5 +14,5 @@ sudo insmod "$WORK/nv_paravirt_mdev.ko" window_mb=$WINDOW_MB
 UUID=$(cat /proc/sys/kernel/random/uuid); echo $UUID > "$WORK/uuid"
 echo $UUID | sudo tee /sys/class/mdev_bus/nv_paravirt_mdev/mdev_supported_types/nv_paravirt-1/create >/dev/null
 sudo sh -c "rm -f $RAM_FILE; truncate -s $MEM $RAM_FILE; chmod 600 $RAM_FILE"
-sudo -b sh -c "$REPO/src/relay/daemon/nv_relay_daemon --uuid $UUID --guest-ram $RAM_FILE ${RAM_LOW:+--guest-ram-low $RAM_LOW} --user $WARP_USER -v -v > $WORK/daemon.log 2>&1" </dev/null >/dev/null 2>&1
+sudo -b sh -c "$REPO/src/relay/daemon/nv_relay_daemon --uuid $UUID --guest-ram $RAM_FILE ${RAM_LOW:+--guest-ram-low $RAM_LOW} --user $WARP_USER ${VRAM_QUOTA:+--vram-quota $VRAM_QUOTA} -v -v > $WORK/daemon.log 2>&1" </dev/null >/dev/null 2>&1
 echo "host up: $UUID (daemon log: $WORK/daemon.log)"

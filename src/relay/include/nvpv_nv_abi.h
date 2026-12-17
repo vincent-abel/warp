@@ -99,6 +99,39 @@
 #define NVPV_SZ_RS_ACCESS_MASK                               4
 #define NVPV_NVOS64_FLAGS_FINN_SERIALIZED                    0x1
 
+/* ---- Object tree (VRAM accounting): handles of alloc, free, dup */
+#define NVPV_OFF_NVOS21_PARAMETERS_hRoot                     0
+#define NVPV_OFF_NVOS21_PARAMETERS_hObjectParent             4
+#define NVPV_OFF_NVOS21_PARAMETERS_hObjectNew                8
+#define NVPV_OFF_NVOS64_PARAMETERS_hRoot                     0
+#define NVPV_OFF_NVOS64_PARAMETERS_hObjectParent             4
+#define NVPV_OFF_NVOS64_PARAMETERS_hObjectNew                8
+#define NVPV_OFF_NVOS05_PARAMETERS_hRoot                     0
+#define NVPV_OFF_NVOS05_PARAMETERS_hObjectParent             4
+#define NVPV_OFF_NVOS05_PARAMETERS_hObjectNew                8
+#define NVPV_OFF_NVOS05_PARAMETERS_status                    16
+#define NVPV_OFF_NVOS55_PARAMETERS_hClient                   0
+#define NVPV_OFF_NVOS55_PARAMETERS_hParent                   4
+#define NVPV_OFF_NVOS55_PARAMETERS_hObject                   8
+#define NVPV_OFF_NVOS55_PARAMETERS_hClientSrc                12
+#define NVPV_OFF_NVOS55_PARAMETERS_hObjectSrc                16
+#define NVPV_OFF_NVOS55_PARAMETERS_status                    24
+#define NVPV_OFF_NVOS02FD_hObjectParent                      4
+#define NVPV_NV01_ROOT                                       0x0
+#define NVPV_NV01_ROOT_NON_PRIV                              0x1
+#define NVPV_NV01_ROOT_CLIENT                                0x41
+#define NVPV_NV01_MEMORY_LOCAL_USER                          0x40
+#define NVPV_SZ_NV_MEMORY_ALLOCATION_PARAMS                  128
+#define NVPV_OFF_NV_MEMORY_ALLOCATION_PARAMS_attr            24
+#define NVPV_OFF_NV_MEMORY_ALLOCATION_PARAMS_size            64
+#define NVPV_NVOS32_ATTR_LOCATION_SHIFT                      25
+#define NVPV_NVOS32_ATTR_LOCATION_MASK                       3
+#define NVPV_NVOS32_ATTR_LOCATION_PCI                        0x1
+#define NVPV_NVOS32_FUNCTION_INFO                            5
+#define NVPV_NVOS32_FUNCTION_FREE                            3
+#define NVPV_NVOS32_FUNCTION_GET_MEM_ALIGNMENT               18
+#define NVPV_NV_ERR_NO_MEMORY                                0x51
+
 /* ---- ALLOC_MEMORY (NVOS02 + fd) */
 #define NVPV_SZ_nv_ioctl_nvos02_parameters_with_fd           56
 #define NVPV_OFF_NVOS02FD_hClass                             12
