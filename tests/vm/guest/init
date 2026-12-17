@@ -18,6 +18,10 @@ chroot /mnt /usr/bin/nvidia-smi -L 2>&1; echo "nvidia-smi rc=$?"
 echo "=== M2: CUDA vecadd ==="
 cp /bin/vecadd /mnt/tmp/vecadd
 chroot /mnt /bin/sh -c 'cd /tmp && HOME=/root ./vecadd' 2>&1; echo "vecadd rc=$?"
+echo "=== SEC: host policy probe ==="
+echo 1 > /sys/module/nvpv_guest/parameters/host_policy_test
+probe; echo "probe rc=$?"
+echo 0 > /sys/module/nvpv_guest/parameters/host_policy_test
 grep -qw warp_m3 /proc/cmdline && . /m3.sh
 echo "--- guest dmesg"
 dmesg | grep -iE "nvpv|nvidia" | tail -40

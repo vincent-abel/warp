@@ -112,6 +112,11 @@
 #define NVPV_OFF_NVOS00_PARAMETERS_hObjectOld                8
 #define NVPV_OFF_NVOS00_PARAMETERS_status                    12
 #define NVPV_NV01_MEMORY_SYSTEM_OS_DESCRIPTOR                0x71
+#define NVPV_NV01_MEMORY_LOCAL_PRIVILEGED                    0x3f
+#define NVPV_NV01_MEMORY_FRAMEBUFFER_CONSOLE                 0x76
+#define NVPV_NV01_MEMORY_LIST_SYSTEM                         0x81
+#define NVPV_NV01_MEMORY_LIST_FBMEM                          0x82
+#define NVPV_NV01_MEMORY_LIST_OBJECT                         0x83
 
 /* ---- MAP_MEMORY (NVOS33 + fd) */
 #define NVPV_SZ_nv_ioctl_nvos33_parameters_with_fd           56
@@ -142,6 +147,8 @@
 #define NVPV_UVM_INITIALIZE                                  0x30000001
 #define NVPV_UVM_DEINITIALIZE                                0x30000002
 #define NVPV_UVM_PAGEABLE_MEM_ACCESS                         0x27
+#define NVPV_OFF_UVM_INITIALIZE_PARAMS_flags                 0
+#define NVPV_UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS          0x4
 #define NVPV_OFF_UVM_PAGEABLE_MEM_ACCESS_PARAMS_pageableMemAccess 0
 
 #ifndef NVPV_NV_ABI_NO_TABLES
@@ -171,6 +178,10 @@ static const struct nvpv_emb_desc nvpv_emb_table[] = {
 	{ 0x00801104,   16,    8,    0, 4,     8, 0 },
 	{ 0x00801701,   16,    8,    0, 4,     1, NVPV_EMB_NOIN },
 	{ 0x00410110,   16,    8,    0, 4,     8, 0 },
+	{ 0x20800101,   16,    8,    0, 4,     8, 0 },
+	{ 0x20801301,   16,    8,    0, 4,     8, 0 },
+	{ 0x00801c01,   24,    8,    0, 4,     1, NVPV_EMB_NOIN },
+	{ 0x00801b01,   16,    8,    0, 4,     1, NVPV_EMB_NOIN },
 	{ 0x00801301,   16,    8,    0, 4,     1, NVPV_EMB_NOIN },
 	{ 0x00800201,   16,    8,    0, 4,     4, 0 },
 	{ 0x20800124,   16,    8,    4, 4,     4, 0 },
@@ -203,6 +214,9 @@ static const struct nvpv_emb_desc nvpv_emb_table[] = {
 	{ 0x208001f2,    0,    0,    0, 0,     0, NVPV_EMB_DENY },
 	{ 0x00fd0104,    0,    0,    0, 0,     0, NVPV_EMB_DENY },
 	{ 0x00e00101,    0,    0,    0, 0,     0, NVPV_EMB_DENY },
+	{ 0x0073136a,    0,    0,    0, 0,     0, NVPV_EMB_DENY },
+	{ 0x00000283,    0,    0,    0, 0,     0, NVPV_EMB_DENY },
+	{ 0x00801714,    0,    0,    0, 0,     0, NVPV_EMB_DENY },
 };
 
 #define NVPV_NV01_EVENT_OS_EVENT                             0x79
@@ -477,7 +491,7 @@ static const struct nvpv_uvm_desc nvpv_uvm_table[] = {
 	{ 0x00000027,     8, { 0xffffffff, 0xffffffff }, 0 }, /* UVM_PAGEABLE_MEM_ACCESS */
 	{ 0x00000046,    24, { 0xffffffff, 0xffffffff }, 0 }, /* UVM_PAGEABLE_MEM_ACCESS_ON_GPU */
 	{ 0x00000047,    24, { 0xffffffff, 0xffffffff }, 0 }, /* UVM_POPULATE_PAGEABLE */
-	{ 0x00000051,    80, { 0xffffffff, 0xffffffff }, 0 }, /* UVM_QUERY_RESIDENCY */
+	{ 0x00000051,    80, { 0xffffffff, 0xffffffff }, 1 }, /* UVM_QUERY_RESIDENCY */
 	{ 0x00000003,    48, { 0xffffffff, 0xffffffff }, 0 }, /* UVM_REGION_COMMIT */
 	{ 0x00000004,    24, { 0xffffffff, 0xffffffff }, 0 }, /* UVM_REGION_DECOMMIT */
 	{ 0x00000005,    48, { 0xffffffff, 0xffffffff }, 0 }, /* UVM_REGION_SET_STREAM */

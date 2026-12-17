@@ -34,6 +34,7 @@ The VM reaches about 85–90 % of the host's speed with the same number of CPU t
 - **Same version everywhere:** the host NVIDIA driver, the generated ABI header and the NVIDIA userspace in the VM must be the exact same version.
 - **Not supported:** managed memory (`cudaMallocManaged`), CUDA IPC between processes, `fork()` after CUDA is initialised, and passing NVIDIA file descriptors between guest processes.
 - **Not tested:** `cudaHostRegister`, Vulkan and graphics.
+- **Security:** the daemon treats the guest as hostile. See "Security model" in `src/relay/README.md`. Run the workers as a dedicated user (`--user`), not your desktop account. There is no VRAM quota yet.
 - **No asynchronous GPU error events yet:** `poll()` on the device always reports "nothing pending".
 - **One relay request at a time per VM:** this only affects setup calls, not GPU execution.
 
@@ -77,7 +78,7 @@ sudo truncate -s 16G <ram-file>        # for example a file on /dev/shm
 sudo ./src/relay/daemon/nv_relay_daemon --uuid $UUID --guest-ram <ram-file> --guest-ram-low 2048 --user <user>
 ```
 
-`--guest-ram-low` is the amount of RAM, in MiB, that QEMU places below 4 GiB. On the `q35` machine with more than 2.75 GiB of RAM it is 2048. `--user` runs the workers as an unprivileged user. Add `-v` for logs.
+`--guest-ram-low` is the amount of RAM, in MiB, that QEMU places below 4 GiB. On the `q35` machine with more than 2.75 GiB of RAM it is 2048. `--user` runs the workers as an unprivileged user: pick a dedicated one. Add `-v` for logs.
 
 ### 3. Start the VM
 
@@ -104,7 +105,7 @@ nvidia-smi
 
 ## Automated test
 
-`tests/vm/` boots the host's own kernel in a throwaway VM that sees the host's root filesystem read-only over virtiofs, so the NVIDIA userspace comes straight from the host's disk. It checks the device and the relay, runs `nvidia-smi` and a CUDA program, and can optionally run the LLM benchmark above.
+`tests/vm/` boots the host's own kernel in a throwaway VM that sees the host's root filesystem read-only over virtiofs, so the NVIDIA userspace comes straight from the host's disk. It checks the device and the relay, runs `nvidia-smi` and a CUDA program, plays a hostile guest to check that the daemon refuses the dangerous calls, and can optionally run the LLM benchmark above.
 
 ```bash
 cp tests/vm/warp-test.conf tests/vm/warp-test.local.conf    # then set your values

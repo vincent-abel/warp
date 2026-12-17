@@ -12,6 +12,7 @@ cp "$REPO/src/relay/guest/nvpv_guest.ko" "$I/mods/"
 zstd -qdf /lib/modules/$K/kernel/fs/fuse/virtiofs.ko.zst -o "$I/mods/virtiofs.ko"
 make -s -C "$REPO/src/guest" host-ref          # vecadd against the real libcuda
 cp "$REPO/src/guest/vecadd-host" "$I/bin/vecadd"
+cc -O2 -Wall -Wextra -Werror -I "$REPO/src/relay/include" -o "$I/bin/probe" "$D/probe.c"
 
 BB=$(command -v busybox)
 cp "$BB" "$I/bin/busybox"

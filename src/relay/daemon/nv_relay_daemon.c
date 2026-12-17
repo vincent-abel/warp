@@ -45,6 +45,8 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <linux/landlock.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -338,6 +340,26 @@ static bool rm_escape_allowed(uint32_t nr)
 	}
 }
 
+/* Memory classes whose parameters name host memory: a page list read from a
+ * pointer (MEMORY_LIST_*), the host console framebuffer, privileged video
+ * memory, or an OS descriptor built from a worker address (RM_ALLOC path;
+ * the guest's own pages go through ALLOC_MEMORY, translated below). */
+static bool memory_class_denied(uint32_t cls, bool via_alloc)
+{
+	switch (cls) {
+	case NVPV_NV01_MEMORY_LOCAL_PRIVILEGED:
+	case NVPV_NV01_MEMORY_FRAMEBUFFER_CONSOLE:
+	case NVPV_NV01_MEMORY_LIST_SYSTEM:
+	case NVPV_NV01_MEMORY_LIST_FBMEM:
+	case NVPV_NV01_MEMORY_LIST_OBJECT:
+		return true;
+	case NVPV_NV01_MEMORY_SYSTEM_OS_DESCRIPTOR:
+		return via_alloc;
+	default:
+		return false;
+	}
+}
+
 static const struct nvpv_uvm_desc *uvm_desc(uint32_t cmd)
 {
 	for (size_t i = 0; i < sizeof(nvpv_uvm_table) / sizeof(nvpv_uvm_table[0]); i++)
@@ -440,13 +462,17 @@ static int w_ioctl(struct nvpv_rmsg *m)
 	if (is_uvm) {
 		const struct nvpv_uvm_desc *d = uvm_desc(m->cmd);
 
-		if (!d || d->deny || m->arg_len != d->size || m->naux)
+		if (!d || d->deny || m->arg_len != d->size || m->naux) {
+			logmsg(0, "refused: UVM command 0x%x", m->cmd);
 			return -EPERM;
+		}
 	} else {
 		uint32_t fixed = rm_fixed_size(m->cmd);
 
-		if (!rm_escape_allowed(m->cmd))
+		if (!rm_escape_allowed(m->cmd)) {
+			logmsg(0, "refused: RM escape 0x%x", m->cmd);
 			return -EPERM;
+		}
 		if (fixed && m->arg_len != fixed)
 			return -EINVAL;
 		if (m->cmd == NVPV_NV_ESC_RM_ALLOC && m->arg_len != NVPV_SZ_NVOS21_PARAMETERS &&
@@ -509,7 +535,7 @@ static int w_ioctl(struct nvpv_rmsg *m)
 			if (d->cmd != cmd)
 				continue;
 			if (d->flags & NVPV_EMB_DENY) {
-				logmsg(1, "control 0x%08x refused", cmd);
+				logmsg(0, "refused: control 0x%08x", cmd);
 				ret = -EPERM;
 				goto out;
 			}
@@ -538,6 +564,39 @@ static int w_ioctl(struct nvpv_rmsg *m)
 				wr64(aux[0].p + d->ptr_off, 0);   /* undeclared pointer -> NULL */
 		}
 	}
+
+	/* Memory classes that would reach host memory: refused on every path. */
+	if (!is_uvm && (m->cmd == NVPV_NV_ESC_RM_ALLOC || m->cmd == NVPV_NV_ESC_RM_ALLOC_MEMORY)) {
+		bool via_alloc = m->cmd == NVPV_NV_ESC_RM_ALLOC;
+		uint32_t off = !via_alloc ? NVPV_OFF_NVOS02FD_hClass :
+			       mainb.len == NVPV_SZ_NVOS21_PARAMETERS ? NVPV_OFF_NVOS21_PARAMETERS_hClass :
+									  NVPV_OFF_NVOS64_PARAMETERS_hClass;
+		uint32_t cls = rd32(mainb.p + off);
+
+		if (memory_class_denied(cls, via_alloc)) {
+			logmsg(0, "refused: %s of memory class 0x%x",
+			       via_alloc ? "RM_ALLOC" : "ALLOC_MEMORY", cls);
+			ret = -EPERM;
+			goto out;
+		}
+	}
+
+	/* VID_HEAP_CONTROL: ALLOC_OS_DESCRIPTOR pins the pages at a user
+	 * address, which would be one of this worker's. */
+	if (!is_uvm && m->cmd == NVPV_NV_ESC_RM_VID_HEAP_CONTROL &&
+	    rd32(mainb.p + NVPV_OFF_NVOS32_PARAMETERS_function) ==
+	    NVPV_NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR) {
+		logmsg(0, "refused: VID_HEAP_CONTROL ALLOC_OS_DESCRIPTOR");
+		ret = -EPERM;
+		goto out;
+	}
+
+	/* UVM_INITIALIZE: no pageable memory access (HMM/ATS). Otherwise the
+	 * GPU, driven by the guest, could fault in any page of this worker. */
+	if (is_uvm && m->cmd == NVPV_UVM_INITIALIZE)
+		wr64(mainb.p + NVPV_OFF_UVM_INITIALIZE_PARAMS_flags,
+		     rd64(mainb.p + NVPV_OFF_UVM_INITIALIZE_PARAMS_flags) |
+		     NVPV_UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS);
 
 	/* OS descriptor: the only aux is the guest-physical page list. */
 	if (!is_uvm && m->cmd == NVPV_NV_ESC_RM_ALLOC_MEMORY &&
@@ -757,12 +816,83 @@ out:
 	return ret;
 }
 
+/*
+ * Worker sandbox. A worker only needs the three NVIDIA device nodes, plus
+ * the fds it inherits (socket, /dev/nvpv, guest RAM). If a driver bug ever
+ * gave the guest code execution in a worker, Landlock keeps it away from
+ * every other file of the --user account, from TCP, and from signalling
+ * processes outside the sandbox. Best effort: older kernels get less.
+ */
+static void worker_sandbox(void)
+{
+	struct landlock_ruleset_attr ra = { 0 };
+	uint64_t file_rights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+	char gpu[32];
+	const char *paths[] = { "/dev/nvidiactl", gpu, "/dev/nvidia-uvm" };
+	int abi, rfd;
+
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+		logmsg(0, "worker: no_new_privs failed: %s", strerror(errno));
+
+	abi = (int)syscall(SYS_landlock_create_ruleset, NULL, 0,
+			   LANDLOCK_CREATE_RULESET_VERSION);
+	if (abi < 1) {
+		logmsg(0, "worker: Landlock unavailable, worker not sandboxed");
+		return;
+	}
+	ra.handled_access_fs = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE |
+		LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
+		LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
+		LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR |
+		LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK |
+		LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+		LANDLOCK_ACCESS_FS_MAKE_SYM;
+	if (abi >= 2)
+		ra.handled_access_fs |= LANDLOCK_ACCESS_FS_REFER;
+	if (abi >= 3)
+		ra.handled_access_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+	if (abi >= 4)
+		ra.handled_access_net = LANDLOCK_ACCESS_NET_BIND_TCP |
+					LANDLOCK_ACCESS_NET_CONNECT_TCP;
+	if (abi >= 5) {
+		ra.handled_access_fs |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+		file_rights |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+	}
+#ifdef LANDLOCK_SCOPE_SIGNAL
+	if (abi >= 6)
+		ra.scoped = LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL;
+#endif
+	rfd = (int)syscall(SYS_landlock_create_ruleset, &ra, sizeof(ra), 0);
+	if (rfd < 0) {
+		logmsg(0, "worker: Landlock ruleset failed: %s", strerror(errno));
+		return;
+	}
+	snprintf(gpu, sizeof(gpu), "/dev/nvidia%d", g_gpu_minor);
+	for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		struct landlock_path_beneath_attr pb = { .allowed_access = file_rights };
+
+		pb.parent_fd = open(paths[i], O_PATH | O_CLOEXEC);
+		if (pb.parent_fd < 0)
+			continue;   /* opening it later fails the same way */
+		if (syscall(SYS_landlock_add_rule, rfd, LANDLOCK_RULE_PATH_BENEATH, &pb, 0))
+			logmsg(0, "worker: Landlock rule for %s failed: %s", paths[i],
+			       strerror(errno));
+		close(pb.parent_fd);
+	}
+	if (syscall(SYS_landlock_restrict_self, rfd, 0))
+		logmsg(0, "worker: Landlock restrict failed: %s", strerror(errno));
+	else
+		logmsg(0, "worker: sandboxed (Landlock ABI %d)", abi);
+	close(rfd);
+}
+
 static void worker_main(int sock, uint32_t tgid)
 {
 	struct nvpv_rmsg m;
 
 	prctl(PR_SET_PDEATHSIG, SIGKILL);
 	prctl(PR_SET_NAME, "nvpv-worker");
+	worker_sandbox();
 	logmsg(1, "worker for guest process %u", tgid);
 
 	for (;;) {

@@ -346,6 +346,15 @@ static int nvpv_add_aux(struct nvpv_req *r, u8 parent, u32 ptr_off, u64 len,
 	return 0;
 }
 
+/*
+ * Test only: forward the calls this driver would refuse, so that the host
+ * daemon's own policy is what refuses them (tests/vm probe). The guest is
+ * untrusted anyway: this changes nothing for the host's safety.
+ */
+static bool host_policy_test;
+module_param(host_policy_test, bool, 0644);
+MODULE_PARM_DESC(host_policy_test, "Test: let refused calls through to the host policy");
+
 static int nvpv_prep_control(struct nvpv_req *r)
 {
 	u32 cmd, flags, psize;
@@ -358,7 +367,7 @@ static int nvpv_prep_control(struct nvpv_req *r)
 	psize = rd32(r->main + NVPV_OFF_NVOS54_PARAMETERS_paramsSize);
 
 	/* OS_UNIX controls handle fds (export/import of objects): v1 refuses them. */
-	if ((cmd >> 8) == NVPV_CTRL_OS_UNIX_INTERFACE &&
+	if ((cmd >> 8) == NVPV_CTRL_OS_UNIX_INTERFACE && !host_policy_test &&
 	    cmd != NVPV_CTRL_OS_UNIX_MEMACCT_GET_IMPL) {   /* fd-free query */
 		pr_info_ratelimited("control 0x%08x (OS_UNIX) refused\n", cmd);
 		return -EPERM;
@@ -376,6 +385,8 @@ static int nvpv_prep_control(struct nvpv_req *r)
 		if (d->cmd != cmd)
 			continue;
 		if (d->flags & NVPV_EMB_DENY) {
+			if (host_policy_test)
+				continue;
 			pr_info_ratelimited("control 0x%08x refused (hardware/debug access)\n", cmd);
 			return -EPERM;
 		}
@@ -571,7 +582,7 @@ static int nvpv_prep_rm(struct nvpv_req *r)
 		if (r->len != NVPV_SZ_NVOS32_PARAMETERS)
 			return -EINVAL;
 		if (rd32(r->main + NVPV_OFF_NVOS32_PARAMETERS_function) ==
-		    NVPV_NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR)
+		    NVPV_NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR && !host_policy_test)
 			return -EPERM;
 		return 0;
 
@@ -609,7 +620,7 @@ static int nvpv_prep_uvm(struct nvpv_req *r, unsigned int cmd)
 		pr_info_ratelimited("unknown UVM command 0x%x\n", cmd);
 		return -ENOTTY;
 	}
-	if (d->deny) {
+	if (d->deny && !host_policy_test) {
 		pr_info_ratelimited("UVM command 0x%x refused (tools/dma-buf)\n", cmd);
 		return -EPERM;
 	}

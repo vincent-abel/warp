@@ -55,6 +55,8 @@ awk '
 		deny=0
 		case "$n" in
 		*TOOLS*|*DMA_BUF*) deny=1 ;;   # debug tools and dma-buf import: out of scope v1
+		# Reads page addresses from user pointers (uvm_va_range.c).
+		UVM_QUERY_RESIDENCY) deny=1 ;;
 		esac
 		e1=-1; e2=-1
 		[ -n "$f1" ] && e1="offsetof(${n}_PARAMS, $f1)"

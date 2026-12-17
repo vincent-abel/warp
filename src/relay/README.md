@@ -79,7 +79,7 @@ The risk identified earlier: `nvidia-uvm` binds a VA space to the `mm` of the pr
 
 1. **One worker process per guest process.** Each guest process gets its own host process, holding its own RM and UVM fds. UVM sees one client per `mm`, exactly as on bare metal. It also isolates guest processes from each other, and when a guest process exits, its host process exits too and the driver cleans up.
 2. **`cudaMalloc` memory does not need CPU mappings on the host.** `uvm_create_external_range()` and `MAP_EXTERNAL_ALLOCATION` work on GPU VAs. They don't look for a CPU `vma` (`uvm_map_external.c`): the `mm` is only used to clean up HMM blocks. CUDA can therefore place its device allocations at the same addresses as in the guest process, with no conflict in the worker.
-3. **HMM is switched off through the relay.** `UVM_PAGEABLE_MEM_ACCESS` is forced to "no" on both sides. Without that, the GPU would try to fault in pages from the worker's memory instead of the guest's.
+3. **HMM is switched off through the relay.** The daemon adds `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS` to every `UVM_INITIALIZE`, and answers "no" to `UVM_PAGEABLE_MEM_ACCESS`. Without that, the GPU would fault in pages from the worker's memory instead of the guest's (see the security model below).
 4. **`mmap` of `/dev/nvidia-uvm`** (semaphore pools, managed memory) is mirrored at the **same address** in the worker (`MAP_FIXED_NOREPLACE`). The worker's address space is almost empty, so collisions are unlikely.
 5. **Not supported in v1:**
    - managed memory (`cudaMallocManaged`), because CPU/GPU migrations can't stay coherent with a copy pinned for the guest;
@@ -174,5 +174,36 @@ Diagnostics kept in the code: `verify_maps=1` (guest), `NVPV_DUMP_CTRL=0x<cmd>` 
   - `fork()` in the guest after CUDA is initialised: mappings are `VM_DONTCOPY`.
   - fds passed between guest processes (`SCM_RIGHTS`).
 - **Cache attributes on the guest side.** KVM decides the effective memory type of BAR4 for the guest (EPT). WC mappings of BAR1 may end up UC in the guest, which is slower but correct. To measure at M2.
-- **RM allocation parameters with embedded pointers.** If a class has them, RM could dereference a guest-supplied address inside the **worker**. The worker only holds that guest process's own data (the BAR2 heap and its own GPU mappings), and it runs unprivileged (`--user`). The exposure is limited to the guest attacking itself.
 - **One request in flight for the whole VM.** That's fine for the control path. The data path (mmap) doesn't go through the relay.
+
+## Security model
+
+The guest kernel is untrusted: everything the guest driver checks, the daemon checks again. The threat to guard against is the guest making the NVIDIA driver touch **host** memory. A worker runs as the `--user` account, so any read or write of a worker address that the guest chooses, or code execution in a worker, would reach that account. Use a dedicated user with no other files for `--user`.
+
+What the daemon enforces:
+
+- **Every block is copied** out of the shared memory before it is checked, so the guest cannot change it after the check.
+- **Allowlists** cover RM escapes and UVM commands, plus a size check for each.
+- **No guest pointer reaches the driver.** Each pointer RM follows is either replaced by the address of a checked local copy, or set to NULL. The list of pointers comes from RM itself:
+  - `embedded_param_copy.c` for controls;
+  - the deprecated `_V2` converters (`GPU_GET_INFO`, `FB_GET_INFO`, `NVDEC/NVENC_GET_CAPS`);
+  - the allocation parameters;
+  - the OS descriptor page list, which is translated from guest-physical pages.
+- **Host-memory paths are refused:**
+  - `VID_HEAP_CONTROL` / `ALLOC_OS_DESCRIPTOR`, and `RM_ALLOC` of an OS descriptor, which both pin pages at a user address;
+  - memory-list classes (page numbers read from a pointer), the console framebuffer and privileged video memory;
+  - `IDLE_CHANNELS`, which reads handle lists from user memory and can stall other clients' channels;
+  - the debug, register, I2C, ACPI and firmware controls;
+  - `UVM_QUERY_RESIDENCY`, the UVM tools and dma-buf commands.
+- **No HMM:** without it, a guest GPU kernel cannot fault in the worker's pages.
+- **Sandboxed workers:**
+  - `no_new_privs`;
+  - Landlock: a worker can open only `/dev/nvidiactl`, `/dev/nvidiaN` and `/dev/nvidia-uvm`, cannot use TCP, and cannot signal processes outside its sandbox.
+- **No guest-visible host addresses:** worker addresses are restored before the reply, and NUMA physical addresses are zeroed.
+
+How it is tested: `tests/vm/probe.c` plays a hostile guest. The guest driver's `host_policy_test=1` makes it forward the calls it would normally refuse, and each one must come back `EPERM` from the daemon. The method that found these paths: list every user copy (`rmapiParamsCopyIn`, `CopyUser`, `copy_from_user`, `os_lock_user_pages`) in the RM and UVM sources of the pinned version, and match it against the daemon's policy.
+
+Not covered yet:
+
+- VRAM and GPU-time quotas: a guest can still allocate all free video memory.
+- Asynchronous error events (`poll()`).

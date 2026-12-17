@@ -17,6 +17,16 @@
 #include "nv-ioctl-numa.h"
 #include "nv-unix-nvos-params-wrappers.h"
 #include "class/cl0071.h"
+#include "class/cl003f.h"
+#include "class/cl0076.h"
+#include "class/cl84a0.h"
+#include "ctrl/ctrl0000/ctrl0000gpu.h"
+#include "ctrl/ctrl0073/ctrl0073dp.h"
+#include "ctrl/ctrl0080/ctrl0080fifo.h"
+#include "ctrl/ctrl0080/ctrl0080nvdec.h"
+#include "ctrl/ctrl0080/ctrl0080nvenc.h"
+#include "ctrl/ctrl2080/ctrl2080fb.h"
+#include "ctrl/ctrl2080/ctrl2080gpu.h"
 #include "ctrl/ctrl0000/ctrl0000system.h"
 #include "ctrl/ctrl0000/ctrl0000nvd.h"
 #include "ctrl/ctrl0000/ctrl0000unix.h"
@@ -168,6 +178,13 @@ int main(void)
 	OFF(NVOS00_PARAMETERS, hObjectOld);
 	OFF(NVOS00_PARAMETERS, status);
 	PX("NVPV_NV01_MEMORY_SYSTEM_OS_DESCRIPTOR", NV01_MEMORY_SYSTEM_OS_DESCRIPTOR);
+	/* Classes whose parameters name host memory (page lists, the console
+	 * framebuffer, privileged video memory): never for a guest. */
+	PX("NVPV_NV01_MEMORY_LOCAL_PRIVILEGED", NV01_MEMORY_LOCAL_PRIVILEGED);
+	PX("NVPV_NV01_MEMORY_FRAMEBUFFER_CONSOLE", NV01_MEMORY_FRAMEBUFFER_CONSOLE);
+	PX("NVPV_NV01_MEMORY_LIST_SYSTEM", NV01_MEMORY_LIST_SYSTEM);
+	PX("NVPV_NV01_MEMORY_LIST_FBMEM", NV01_MEMORY_LIST_FBMEM);
+	PX("NVPV_NV01_MEMORY_LIST_OBJECT", NV01_MEMORY_LIST_OBJECT);
 	printf("\n");
 
 	printf("/* ---- MAP_MEMORY (NVOS33 + fd) */\n");
@@ -203,6 +220,8 @@ int main(void)
 	PX("NVPV_UVM_INITIALIZE", UVM_INITIALIZE);
 	PX("NVPV_UVM_DEINITIALIZE", UVM_DEINITIALIZE);
 	PX("NVPV_UVM_PAGEABLE_MEM_ACCESS", UVM_PAGEABLE_MEM_ACCESS);
+	OFF(UVM_INITIALIZE_PARAMS, flags);
+	PX("NVPV_UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS", UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS);
 	OFF(UVM_PAGEABLE_MEM_ACCESS_PARAMS, pageableMemAccess);
 	printf("\n");
 
@@ -244,6 +263,16 @@ int main(void)
 	    capsTbl, capsTblSize, 1, "NVPV_EMB_NOIN");
 	EMB(NV0041_CTRL_CMD_GET_SURFACE_INFO, NV0041_CTRL_GET_SURFACE_INFO_PARAMS,
 	    surfaceInfoList, surfaceInfoListSize, sizeof(NV0041_CTRL_SURFACE_INFO), "0");
+	/* Deprecated controls that RM converts to their _V2 form after copying
+	 * the list in (interface/deprecated/rmapi_deprecated_control.c). */
+	EMB(NV2080_CTRL_CMD_GPU_GET_INFO, NV2080_CTRL_GPU_GET_INFO_PARAMS,
+	    gpuInfoList, gpuInfoListSize, sizeof(NV2080_CTRL_GPU_INFO), "0");
+	EMB(NV2080_CTRL_CMD_FB_GET_INFO, NV2080_CTRL_FB_GET_INFO_PARAMS,
+	    fbInfoList, fbInfoListSize, sizeof(NV2080_CTRL_FB_INFO), "0");
+	EMB(NV0080_CTRL_CMD_NVDEC_GET_CAPS, NV0080_CTRL_NVDEC_GET_CAPS_PARAMS,
+	    capsTbl, capsTblSize, 1, "NVPV_EMB_NOIN");
+	EMB(NV0080_CTRL_CMD_NVENC_GET_CAPS, NV0080_CTRL_NVENC_GET_CAPS_PARAMS,
+	    capsTbl, capsTblSize, 1, "NVPV_EMB_NOIN");
 	/* NV0000_CTRL_CMD_OS_GET_CAPS: listed by RM but absent from the 620.73.04
 	 * SDK; unknown commands fall through to the generic path. */
 	EMB(NV0080_CTRL_CMD_FB_GET_CAPS, NV0080_CTRL_FB_GET_CAPS_PARAMS,
@@ -287,6 +316,12 @@ int main(void)
 	DENY(NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL);
 	DENY(NV00FD_CTRL_CMD_ATTACH_GPU);
 	DENY(NV00E0_CTRL_CMD_EXPORT_MEM);
+	/* Deprecated display control with a nested pointer, and channel idling,
+	 * which reads handle lists from user memory and can stall other
+	 * clients' channels (src/kernel/gpu/fifo/kernel_idle_channels.c). */
+	DENY(NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES);
+	DENY(NV0000_CTRL_CMD_IDLE_CHANNELS);
+	DENY(NV0080_CTRL_CMD_FIFO_IDLE_CHANNELS);
 	printf("};\n\n");
 
 	print_alloc_table();
