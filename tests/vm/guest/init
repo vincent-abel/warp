@@ -1,0 +1,25 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+echo "=== M0: guest $(uname -r) ==="
+insmod /mods/virtiofs.ko
+mount -t virtiofs -o ro hostroot /mnt || { echo "virtiofs mount FAILED"; poweroff -f; }
+grep -l 0x00f0 /sys/bus/pci/devices/*/device
+echo "--- insmod nvpv_guest"
+insmod /mods/nvpv_guest.ko; echo "insmod rc=$?"
+dmesg | grep -i nvpv
+ls -la /dev/nvidia* ; cat /proc/driver/nvidia/version
+for d in /sys/bus/pci/devices/*; do [ "$(cat $d/device)" = 0x00f0 ] && echo "BAR4: $(sed -n 5p $d/resource)"; done
+for d in proc sys dev; do mount --bind /$d /mnt/$d; done
+for d in tmp run var/tmp root; do mount -t tmpfs tmpfs /mnt/$d 2>/dev/null; done
+echo "=== M1: nvidia-smi ==="
+chroot /mnt /usr/bin/nvidia-smi -L 2>&1; echo "nvidia-smi rc=$?"
+echo "=== M2: CUDA vecadd ==="
+cp /bin/vecadd /mnt/tmp/vecadd
+chroot /mnt /bin/sh -c 'cd /tmp && HOME=/root ./vecadd' 2>&1; echo "vecadd rc=$?"
+grep -qw warp_m3 /proc/cmdline && . /m3.sh
+echo "--- guest dmesg"
+dmesg | grep -iE "nvpv|nvidia" | tail -40
+echo "=== END ==="
+poweroff -f

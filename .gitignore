@@ -1,0 +1,31 @@
+# AI Session Memory & Local Specs
+claude.md
+.session-state.md
+specs/
+
+# Environment & Secrets
+.env
+*.local
+*.local.*
+
+# System & Tooling
+node_modules/
+.DS_Store
+dist/
+
+# Build outputs
+*.o
+*.ko
+*.mod
+*.mod.c
+*.cmd
+.*.cmd
+*.order
+*.symvers
+.tmp_versions/
+src/daemon/nv_virt_daemon
+src/relay/daemon/nv_relay_daemon
+src/guest/libcuda.so
+src/guest/libcuda.so.1
+src/guest/vecadd
+src/guest/vecadd-host
