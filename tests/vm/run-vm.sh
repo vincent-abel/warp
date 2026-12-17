@@ -4,12 +4,20 @@
 # QUOTA_TEST=1 fills the VRAM up to VRAM_QUOTA (host-up.sh must use the same).
 # PIN_FIRST=n pins vCPU i to host core n+i. The VM sees the host's root
 # filesystem read-only over virtiofs, so it loads NVIDIA's userspace from disk.
+# GUI=1 opens a window on the guest screen and ends in a shell there instead
+# of powering off (no timeout; type poweroff -f to stop).
 . "$(dirname "$(readlink -f "$0")")/common.sh"
 UUID=$(cat "$WORK/uuid")
 rm -f "$WORK"/vfs.sock*
 $VIRTIOFSD --socket-path="$WORK/vfs.sock" --shared-dir=/ --readonly --sandbox=chroot --seccomp=none --cache=auto > "$WORK/virtiofsd.log" 2>&1 </dev/null &
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -S "$WORK/vfs.sock" ] && break; sleep 0.5; done
 APPEND="console=ttyS0 rdinit=/init panic=-1 module_blacklist=nvidia,nvidia_uvm,nvidia_drm,nvidia_modeset loglevel=4"
+if [ "$GUI" = 1 ]; then
+	APPEND="$APPEND console=tty0 warp_shell"; TMO=0
+	VIEW="-display gtk,zoom-to-fit=on -vga std"
+else
+	VIEW="-nographic -display none"
+fi
 [ "$QUOTA_TEST" = 1 ] && APPEND="$APPEND warp_quota=$VRAM_QUOTA"
 [ "$M3" = 1 ] && APPEND="$APPEND warp_m3 warp_engine=$ENGINE_DIR warp_modeldir=$MODEL_DIR warp_model=$MODEL_FILE warp_alias=$MODEL_ALIAS"
 if [ -n "$PIN_FIRST" ]; then
@@ -28,4 +36,4 @@ timeout $TMO qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp $SMP -m $M
   -device vhost-user-fs-pci,chardev=vfs,tag=hostroot \
   -device vfio-pci,sysfsdev=/sys/bus/mdev/devices/$UUID,display=off \
   -kernel "$KERNEL" -initrd "$WORK/initrd.gz" -append "$APPEND" \
-  -nographic -no-reboot -display none -serial stdio -monitor none "$@"
+  $VIEW -no-reboot -serial stdio -monitor none "$@"

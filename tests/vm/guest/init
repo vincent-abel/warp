@@ -27,4 +27,8 @@ grep -qw warp_m3 /proc/cmdline && . /m3.sh
 echo "--- guest dmesg"
 dmesg | grep -iE "nvpv|nvidia" | tail -40
 echo "=== END ==="
+if grep -qw warp_shell /proc/cmdline; then
+	echo "Shell in the VM: chroot /mnt /usr/bin/nvidia-smi, chroot /mnt /bin/bash; poweroff -f to stop"
+	setsid cttyhack sh
+fi
 poweroff -f
