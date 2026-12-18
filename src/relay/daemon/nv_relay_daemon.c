@@ -154,7 +154,7 @@ static struct wsess W_sess[MAX_WSESS];
 static struct wmap  W_map[MAX_MAPS];
 
 /* OS descriptors: guest pages mapped from the RAM file, handed to RM. */
-struct wosd { uint32_t hroot, hobj; void *va; size_t len; };
+struct wosd { uint32_t session, hroot, hobj; void *va; size_t len; };
 static struct wosd W_osd[MAX_MAPS];
 
 struct lbuf {
@@ -211,7 +211,10 @@ static void vram_publish(void)
 static int grp_new(uint64_t bytes)
 {
 	size_t g = 0;
+	uint64_t total;
 
+	if (__builtin_add_overflow(W_vram, bytes, &total))
+		return -1;
 	while (g < W_ngrp && W_grp[g].refs)
 		g++;
 	if (g == W_ngrp) {
@@ -224,7 +227,7 @@ static int grp_new(uint64_t bytes)
 		W_ngrp += 64;
 	}
 	W_grp[g] = (struct wgrp){ .bytes = bytes, .refs = 0 };
-	W_vram += bytes;
+	W_vram = total;
 	vram_publish();
 	return (int)g;
 }
@@ -348,8 +351,11 @@ static uint64_t vram_request(const struct nvpv_rmsg *m, const uint8_t *mainb, ui
 		return 0;
 	}
 	if (m->cmd == NVPV_NV_ESC_RM_ALLOC_MEMORY &&
-	    rd32(mainb + NVPV_OFF_NVOS02FD_hClass) == NVPV_NV01_MEMORY_LOCAL_USER)
-		return rd64(mainb + NVPV_OFF_NVOS02FD_limit) + 1;
+	    rd32(mainb + NVPV_OFF_NVOS02FD_hClass) == NVPV_NV01_MEMORY_LOCAL_USER) {
+		uint64_t limit = rd64(mainb + NVPV_OFF_NVOS02FD_limit);
+
+		return limit == UINT64_MAX ? UINT64_MAX : limit + 1;
+	}
 	return 0;
 }
 
@@ -380,6 +386,8 @@ static void vram_track(const struct nvpv_rmsg *m, const uint8_t *mainb, uint32_t
 			uint64_t got = vram_request(m, mainb, mlen, aux);
 
 			grp = grp_new(got > want ? got : want);
+			if (grp < 0)
+				logmsg(0, "VRAM accounting: group table full");
 		}
 		obj_add(rd32(mainb + (v21 ? NVPV_OFF_NVOS21_PARAMETERS_hRoot :
 					    NVPV_OFF_NVOS64_PARAMETERS_hRoot)),
@@ -390,8 +398,11 @@ static void vram_track(const struct nvpv_rmsg *m, const uint8_t *mainb, uint32_t
 	case NVPV_NV_ESC_RM_ALLOC_MEMORY:
 		if (rd32(mainb + NVPV_OFF_NVOS02FD_status))
 			return;
-		if (want)
+		if (want) {
 			grp = grp_new(want);
+			if (grp < 0)
+				logmsg(0, "VRAM accounting: group table full");
+		}
 		obj_add(rd32(mainb + NVPV_OFF_NVOS02FD_hRoot),
 			rd32(mainb + NVPV_OFF_NVOS02FD_hObjectParent),
 			rd32(mainb + NVPV_OFF_NVOS02FD_hObjectNew), grp);
@@ -515,6 +526,11 @@ static int w_close(const struct nvpv_rmsg *m)
 	for (int i = 0; i < MAX_MAPS; i++)
 		if (W_map[i].len && W_map[i].session == m->session)
 			w_unmap(&W_map[i]);
+	for (int i = 0; i < MAX_MAPS; i++)
+		if (W_osd[i].len && W_osd[i].session == m->session) {
+			munmap(W_osd[i].va, W_osd[i].len);
+			memset(&W_osd[i], 0, sizeof(W_osd[i]));
+		}
 	close(s->fd);
 	memset(s, 0, sizeof(*s));
 	return 0;
@@ -712,7 +728,7 @@ static int w_ioctl(struct nvpv_rmsg *m)
 	void *osd_va = NULL;
 	size_t osd_len = 0;
 	uint64_t evt_sid = 0, vram_want = 0;
-	bool is_uvm, over_quota = false;
+	bool is_uvm, over_quota = false, aux_ok[NVPV_MAX_AUX] = { false };
 
 	if (!s)
 		return -EBADF;
@@ -764,8 +780,14 @@ static int w_ioctl(struct nvpv_rmsg *m)
 			ret = -EINVAL;
 			goto out;
 		}
+		for (uint32_t j = 0; j < i; j++) {
+			if (m->aux[j].parent == a->parent && m->aux[j].ptr_off == a->ptr_off) {
+				ret = -EINVAL;
+				goto out;
+			}
+		}
 		aux[i].len = a->len;
-		aux[i].p = calloc(1, a->len);
+		aux[i].p = a->copy_in ? malloc(a->len) : calloc(1, a->len);
 		if (!aux[i].p) {
 			ret = -ENOMEM;
 			goto out;
@@ -785,11 +807,14 @@ static int w_ioctl(struct nvpv_rmsg *m)
 			goto out;
 		}
 		/* aux[0], if present, must be the control's parameter block. */
-		if (m->naux && (m->aux[0].parent != NVPV_AUX_PARENT_MAIN ||
-				m->aux[0].ptr_off != NVPV_OFF_NVOS54_PARAMETERS_params ||
-				m->aux[0].len != rd32(mainb.p + NVPV_OFF_NVOS54_PARAMETERS_paramsSize))) {
-			ret = -EINVAL;
-			goto out;
+		if (m->naux) {
+			if (m->aux[0].parent != NVPV_AUX_PARENT_MAIN ||
+			    m->aux[0].ptr_off != NVPV_OFF_NVOS54_PARAMETERS_params ||
+			    m->aux[0].len != rd32(mainb.p + NVPV_OFF_NVOS54_PARAMETERS_paramsSize)) {
+				ret = -EINVAL;
+				goto out;
+			}
+			aux_ok[0] = true;
 		}
 		for (size_t k = 0; k < sizeof(nvpv_emb_table) / sizeof(nvpv_emb_table[0]); k++) {
 			const struct nvpv_emb_desc *d = &nvpv_emb_table[k];
@@ -820,6 +845,7 @@ static int w_ioctl(struct nvpv_rmsg *m)
 						ret = -EINVAL;
 						goto out;
 					}
+					aux_ok[i] = true;
 					declared = true;
 				}
 			}
@@ -898,6 +924,7 @@ static int w_ioctl(struct nvpv_rmsg *m)
 		}
 		osd_len = n * 4096;
 		osd_aux = 0;
+		aux_ok[0] = true;
 	}
 
 	/* ALLOC: the parameter block must have the size RM will read for this
@@ -916,8 +943,10 @@ static int w_ioctl(struct nvpv_rmsg *m)
 				break;
 			}
 		for (uint32_t i = 0; i < m->naux; i++) {
-			if (m->aux[i].parent != NVPV_AUX_PARENT_MAIN)
-				continue;
+			if (m->aux[i].parent != NVPV_AUX_PARENT_MAIN) {
+				ret = -EINVAL;
+				goto out;
+			}
 			if ((m->aux[i].ptr_off == poff && aux[i].len != want) ||
 			    (!v21 && m->aux[i].ptr_off == NVPV_OFF_NVOS64_PARAMETERS_pRightsRequested &&
 			     aux[i].len != NVPV_SZ_RS_ACCESS_MASK)) {
@@ -926,6 +955,9 @@ static int w_ioctl(struct nvpv_rmsg *m)
 				ret = -EINVAL;
 				goto out;
 			}
+			if (m->aux[i].ptr_off == poff ||
+			    (!v21 && m->aux[i].ptr_off == NVPV_OFF_NVOS64_PARAMETERS_pRightsRequested))
+				aux_ok[i] = true;
 			/* OS event: "data" is an fd (session id from the guest). */
 			if (cls == NVPV_NV01_EVENT_OS_EVENT && m->aux[i].ptr_off == poff) {
 				struct wsess *t;
@@ -940,6 +972,16 @@ static int w_ioctl(struct nvpv_rmsg *m)
 				     (uint64_t)t->fd);
 				evt_aux = (int)i;
 			}
+		}
+	}
+
+	/* Reject any aux[] entry that was not explicitly validated above. */
+	for (uint32_t i = 0; i < m->naux; i++) {
+		if (!aux_ok[i]) {
+			logmsg(0, "refused: undeclared aux[%u] (cmd 0x%x parent %u ptr_off %u)",
+			       i, m->cmd, m->aux[i].parent, m->aux[i].ptr_off);
+			ret = -EINVAL;
+			goto out;
 		}
 	}
 
@@ -994,11 +1036,21 @@ static int w_ioctl(struct nvpv_rmsg *m)
 	/* ---- 5. The real ioctl, unless it would take the VM over its quota:
 	 * then RM's own "out of memory" goes back, as from a full GPU. */
 	vram_want = is_uvm ? 0 : vram_request(m, mainb.p, mainb.len, aux);
+	if (!is_uvm && m->cmd == NVPV_NV_ESC_RM_ALLOC_MEMORY &&
+	    rd32(mainb.p + NVPV_OFF_NVOS02FD_hClass) == NVPV_NV01_MEMORY_LOCAL_USER &&
+	    rd64(mainb.p + NVPV_OFF_NVOS02FD_limit) == UINT64_MAX) {
+		ret = -EINVAL;
+		goto out;
+	}
 	if (vram_want && g_vram->quota) {
-		uint64_t need = (vram_want + (2ULL << 20) - 1) & ~((2ULL << 20) - 1);
+		const uint64_t align = 2ULL << 20;
+		uint64_t need = UINT64_MAX;
 		uint64_t used = vm_vram();
+		bool overflow = __builtin_add_overflow(vram_want, align - 1, &need);
 
-		if (used + need > g_vram->quota) {
+		if (!overflow)
+			need &= ~(align - 1);
+		if (overflow || used > g_vram->quota || need > g_vram->quota - used) {
 			logmsg(0, "VRAM quota: %llu MiB requested, %llu of %llu MiB used: refused",
 			       (unsigned long long)(need >> 20), (unsigned long long)(used >> 20),
 			       (unsigned long long)(g_vram->quota >> 20));
@@ -1083,7 +1135,8 @@ static int w_ioctl(struct nvpv_rmsg *m)
 			if (!W_osd[i].len)
 				k = i;
 		if (!ret && !rd32(mainb.p + NVPV_OFF_NVOS02FD_status) && k >= 0) {
-			W_osd[k] = (struct wosd){ rd32(mainb.p + NVPV_OFF_NVOS02FD_hRoot),
+			W_osd[k] = (struct wosd){ m->session,
+						  rd32(mainb.p + NVPV_OFF_NVOS02FD_hRoot),
 						  rd32(mainb.p + NVPV_OFF_NVOS02FD_hObjectNew),
 						  osd_va, osd_len };
 			logmsg(2, "OS descriptor: %zu KiB of guest memory mapped", osd_len >> 10);
@@ -1350,31 +1403,34 @@ static int handle(struct nvpv_rmsg *m)
 	return -ENOSYS;
 }
 
+static uint32_t g_cmd_tail, g_rsp_head;
+
 static unsigned process_ring(void)
 {
 	struct nvpv_shm_hdr *h = S.hdr;
 	const uint32_t mask = NVPV_RING_ENTRIES - 1;
-	uint32_t head = load_acq(&h->cmd_head), tail = h->cmd_tail, rhead = h->rsp_head;
+	uint32_t head = load_acq(&h->cmd_head);
 	unsigned done = 0;
 
-	if (head - tail > NVPV_RING_ENTRIES) {
+	if (head - g_cmd_tail > NVPV_RING_ENTRIES) {
 		logmsg(0, "inconsistent ring: ignored");
-		store_rel(&h->cmd_tail, head);
+		g_cmd_tail = head;
+		store_rel(&h->cmd_tail, g_cmd_tail);
 		return 0;
 	}
-	while (tail != head) {
+	while (g_cmd_tail != head) {
 		struct nvpv_rmsg m;
 
-		if (rhead - load_acq(&h->rsp_tail) >= NVPV_RING_ENTRIES)
+		if (g_rsp_head - load_acq(&h->rsp_tail) >= NVPV_RING_ENTRIES)
 			break;
-		memcpy(&m, &S.cmd[tail & mask], sizeof(m));
+		memcpy(&m, &S.cmd[g_cmd_tail & mask], sizeof(m));
 		m.ret = handle(&m);
 		m.magic = NVPV_RELAY_MAGIC;
-		memcpy(&S.rsp[rhead & mask], &m, sizeof(m));
-		rhead++;
-		tail++;
-		store_rel(&h->rsp_head, rhead);
-		store_rel(&h->cmd_tail, tail);
+		memcpy(&S.rsp[g_rsp_head & mask], &m, sizeof(m));
+		g_rsp_head++;
+		g_cmd_tail++;
+		store_rel(&h->rsp_head, g_rsp_head);
+		store_rel(&h->cmd_tail, g_cmd_tail);
 		done++;
 	}
 	return done;
@@ -1565,6 +1621,8 @@ int main(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	gen = load_acq(&S.hdr->generation);
+	g_cmd_tail = load_acq(&S.hdr->cmd_tail);
+	g_rsp_head = load_acq(&S.hdr->rsp_head);
 	logmsg(0, "relay ready: host driver %s, guest /dev/nvidia0 -> /dev/nvidia%d",
 	       g_hello.nv_version, g_gpu_minor);
 
@@ -1585,6 +1643,8 @@ int main(int argc, char **argv)
 				worker_stop(i);
 			ioctl(g_ctl_fd, NVPV_IOC_UNEXPORT_ALL);
 			gen = cur;
+			g_cmd_tail = load_acq(&S.hdr->cmd_tail);
+			g_rsp_head = load_acq(&S.hdr->rsp_head);
 			continue;
 		}
 		if (process_ring()) {

@@ -277,7 +277,8 @@ static int nvpv_resolve_page(unsigned long addr, struct nvpv_wpage *w)
 	}
 
 	/* RM sysmem (vm_insert_page) or UVM: real RAM page, pinned. */
-	if (pin_user_pages(addr, 1, (vma->vm_flags & VM_WRITE) ? FOLL_WRITE : 0,
+	if (pin_user_pages(addr, 1,
+			   FOLL_LONGTERM | ((vma->vm_flags & VM_WRITE) ? FOLL_WRITE : 0),
 			   &w->pinned) != 1)
 		return -EFAULT;
 	w->pfn = page_to_pfn(w->pinned);
@@ -293,8 +294,8 @@ static int nvpv_win_export(struct nvpv_state *st, struct nvpv_export *e)
 
 	if (!st->win_size)
 		return -ENODEV;
-	if (!e->len || !PAGE_ALIGNED(e->va) || !PAGE_ALIGNED(e->len) ||
-	    e->len > st->win_size)
+	if (!e->len || e->va > ULONG_MAX - e->len || !PAGE_ALIGNED(e->va) ||
+	    !PAGE_ALIGNED(e->len) || e->len > st->win_size)
 		return -EINVAL;
 
 	mutex_lock(&st->win_lock);
@@ -1181,8 +1182,14 @@ static long nvpv_ctl_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 			break;
 		}
 		ret = nvpv_win_export(st, &e);
-		if (!ret && copy_to_user(uarg, &e, sizeof(e)))
+		if (!ret && copy_to_user(uarg, &e, sizeof(e))) {
+			struct nvpv_unexport u = {
+				.window_off = e.window_off,
+				.len = e.len,
+			};
+			nvpv_win_unexport(st, &u);
 			ret = -EFAULT;
+		}
 		break;
 	}
 	case NVPV_IOC_UNEXPORT: {
