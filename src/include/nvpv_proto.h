@@ -18,6 +18,7 @@
  * Disposition de BAR2 :
  *
  *   0x00000  struct nvpv_shm_hdr       (1 page)
+ *   0x00200  struct nvpv_evt_ring      (dans la page 0) hôte -> invité
  *   0x01000  anneau de commandes       (NVPV_RING_ENTRIES x 256 o) invité -> hôte
  *   0x11000  anneau de réponses        (NVPV_RING_ENTRIES x 256 o) hôte  -> invité
  *   0x21000  tas de données            (reste de la BAR)
@@ -26,13 +27,18 @@
 #define NVPV_PROTO_H
 
 #ifdef __KERNEL__
+#include <linux/build_bug.h>
+#include <linux/stddef.h>
 #include <linux/types.h>
+#define NVPV_STATIC_ASSERT(c, m) static_assert(c, m)
 typedef __u8  nvpv_u8;
 typedef __u32 nvpv_u32;
 typedef __s32 nvpv_s32;
 typedef __u64 nvpv_u64;
 #else
+#include <stddef.h>
 #include <stdint.h>
+#define NVPV_STATIC_ASSERT(c, m) _Static_assert(c, m)
 typedef uint8_t  nvpv_u8;
 typedef uint32_t nvpv_u32;
 typedef int32_t  nvpv_s32;
@@ -64,6 +70,7 @@ typedef uint64_t nvpv_u64;
 #define NVPV_REG_HOST_STATUS    0x1c /* RO  NVPV_HOST_*                        */
 
 #define NVPV_IRQ_RSP            (1u << 0) /* réponses disponibles */
+#define NVPV_IRQ_EVENT          (1u << 1) /* événements RM : anneau d'événements */
 #define NVPV_HOST_DAEMON_READY  (1u << 0) /* un démon est attaché */
 
 /* ---------------------------------------------------------------- BAR2 */
@@ -101,6 +108,45 @@ struct nvpv_shm_hdr {
 	/* 192 */ nvpv_u32 rsp_head; nvpv_u32 _pad3[15];
 	/* 256 */ nvpv_u32 rsp_tail; nvpv_u32 _pad4[15];
 };
+
+/*
+ * Anneau d'événements RM (hôte -> invité), dans la page 0 de BAR2, après
+ * l'en-tête. Chaque entrée est l'identifiant de session invitée dont le fd
+ * hôte est devenu lisible (événement OS RM en attente). Le démon écrit
+ * l'entrée, publie head (release), puis lève NVPV_IRQ_EVENT ; l'invité lit
+ * head (acquire), consomme, publie tail (release). Indices libres (u32),
+ * position = idx & mask. Anneau plein : l'événement est perdu et drop
+ * est incrémenté (l'invité doit alors réveiller toutes ses sessions).
+ * Le démon (ré)initialise l'anneau à son démarrage et à chaque reset.
+ */
+#define NVPV_EVT_MAGIC        0x544e5645u /* "EVNT" */
+#define NVPV_EVT_RING_OFF     0x200u
+#define NVPV_EVT_RING_ENTRIES 256u        /* power of 2 */
+
+struct nvpv_evt_ring {
+	nvpv_u32 magic;     /* written by daemon on init: NVPV_EVT_MAGIC */
+	nvpv_u32 mask;      /* NVPV_EVT_RING_ENTRIES - 1 */
+	nvpv_u32 head;      /* daemon producer, release store */
+	nvpv_u32 tail;      /* guest consumer, release store */
+	nvpv_u32 drop;      /* incremented by daemon when ring full */
+	nvpv_u32 _pad[11];  /* 64-byte header */
+	nvpv_u32 sessions[NVPV_EVT_RING_ENTRIES];
+};
+
+NVPV_STATIC_ASSERT((NVPV_EVT_RING_ENTRIES & (NVPV_EVT_RING_ENTRIES - 1)) == 0,
+		   "NVPV_EVT_RING_ENTRIES must be a power of 2");
+NVPV_STATIC_ASSERT(sizeof(struct nvpv_shm_hdr) <= NVPV_EVT_RING_OFF,
+		   "event ring overlaps struct nvpv_shm_hdr");
+NVPV_STATIC_ASSERT(sizeof(struct nvpv_evt_ring) == 64u + 4u * NVPV_EVT_RING_ENTRIES,
+		   "struct nvpv_evt_ring layout");
+NVPV_STATIC_ASSERT(NVPV_EVT_RING_OFF + sizeof(struct nvpv_evt_ring) <= NVPV_CMD_RING_OFF,
+		   "event ring overlaps the command ring");
+NVPV_STATIC_ASSERT(offsetof(struct nvpv_evt_ring, magic) == 0, "nvpv_evt_ring.magic");
+NVPV_STATIC_ASSERT(offsetof(struct nvpv_evt_ring, mask) == 4, "nvpv_evt_ring.mask");
+NVPV_STATIC_ASSERT(offsetof(struct nvpv_evt_ring, head) == 8, "nvpv_evt_ring.head");
+NVPV_STATIC_ASSERT(offsetof(struct nvpv_evt_ring, tail) == 12, "nvpv_evt_ring.tail");
+NVPV_STATIC_ASSERT(offsetof(struct nvpv_evt_ring, drop) == 16, "nvpv_evt_ring.drop");
+NVPV_STATIC_ASSERT(offsetof(struct nvpv_evt_ring, sessions) == 64, "nvpv_evt_ring.sessions");
 
 /*
  * Message (commande ou réponse), 256 octets fixes.

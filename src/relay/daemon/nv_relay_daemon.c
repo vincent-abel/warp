@@ -33,6 +33,7 @@
 #include <getopt.h>
 #include <grp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -41,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -113,6 +115,11 @@ struct shm {
 
 static struct shm S;
 static int g_ctl_fd = -1;          /* /dev/nvpv, inherited by workers */
+
+/* RM event relay: the BAR2 event ring (main is its only producer) and the
+ * pipe through which the workers hand main the sessions with an event. */
+static struct nvpv_evt_ring *g_evt;
+static int g_evt_pipe[2] = { -1, -1 };
 static int g_gpu_minor;            /* guest /dev/nvidia0 -> host /dev/nvidia<N> */
 
 /* Guest RAM, shared with QEMU (memory-backend-file,share=on). Guest-physical
@@ -147,7 +154,9 @@ static void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 /*                               WORKER                                 */
 /* =================================================================== */
 
-struct wsess { uint32_t id; uint32_t node; int fd; };
+/* nevt: OS events registered through this session (NV_ESC_ALLOC_OS_EVENT
+ * issued on it); while non-zero, its fd is watched for RM events. */
+struct wsess { uint32_t id; uint32_t node; int fd; uint32_t nevt; };
 struct wmap  { uint32_t session; uint64_t window_off, len; void *va; };
 
 static struct wsess W_sess[MAX_WSESS];
@@ -477,6 +486,93 @@ static void osd_freed(uint32_t hroot, uint32_t hobj)
 	}
 }
 
+/* ------------------------------------------------------------ RM events
+ *
+ * nvidia.ko queues an OS event on the file the NV_ESC_ALLOC_OS_EVENT ioctl
+ * was issued on (nv_post_event: event->nvfp) and wakes its poll waitqueue;
+ * the "fd" field of that ioctl is only the key NV01_EVENT_OS_EVENT names.
+ * So the fd to watch is the issuing session's.
+ *
+ * Each worker watches its sessions' fds from a thread of its own, so an
+ * event is seen even while the worker sits in a long ioctl. The thread only
+ * writes session ids to g_evt_pipe; main pushes them to the guest.
+ *
+ * Edge-triggered, not one-shot: one notification per RM wake-up, with no
+ * re-arming. Re-arming on GET_EVENT_DATA would stall sessions whose events
+ * carry no data (NV01_EVENT_WITHOUT_EVENT_DATA): nothing ever reads those.
+ * Note that nvidia_poll() clears the "dataless event pending" flag: the
+ * guest must report readiness from our notification, not from the host.
+ * The host fds stay blocking: nvidia_poll() skips poll_wait on O_NONBLOCK
+ * files, and epoll would then never be woken.
+ */
+static int W_evt_epfd = -1;
+
+static void *evt_watcher(void *arg)
+{
+	sigset_t all;
+
+	(void)arg;
+	sigfillset(&all);
+	pthread_sigmask(SIG_BLOCK, &all, NULL);
+	for (;;) {
+		struct epoll_event ev[64];
+		uint32_t sid[64];
+		int n = epoll_wait(W_evt_epfd, ev, 64, -1);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			logmsg(0, "RM events: epoll_wait: %s", strerror(errno));
+			return NULL;
+		}
+		for (int i = 0; i < n; i++)
+			sid[i] = ev[i].data.u32;
+		/* <= PIPE_BUF: written whole or not at all, never interleaved. */
+		if (n && write(g_evt_pipe[1], sid, (size_t)n * sizeof(sid[0])) < 0) {
+			/* main is far behind: tell the guest events were lost. */
+			__atomic_fetch_add(&g_evt->drop, (uint32_t)n, __ATOMIC_RELAXED);
+			logmsg(1, "RM events: %d lost (%s)", n, strerror(errno));
+		}
+	}
+}
+
+/* Starts watching s's fd, on the first OS event registered through it. */
+static void evt_arm(struct wsess *s)
+{
+	struct epoll_event ev = { .events = EPOLLIN | EPOLLET, .data.u32 = s->id };
+
+	if (s->nevt++)
+		return;
+	if (W_evt_epfd < 0) {
+		pthread_t t;
+		int ep = epoll_create1(EPOLL_CLOEXEC);
+
+		if (ep < 0) {
+			logmsg(0, "RM events: epoll_create1: %s", strerror(errno));
+			return;
+		}
+		W_evt_epfd = ep;
+		if (pthread_create(&t, NULL, evt_watcher, NULL)) {
+			logmsg(0, "RM events: no watcher thread, events not relayed");
+			close(ep);
+			W_evt_epfd = -1;
+			return;
+		}
+		pthread_detach(t);
+	}
+	if (epoll_ctl(W_evt_epfd, EPOLL_CTL_ADD, s->fd, &ev) < 0 && errno != EEXIST)
+		logmsg(0, "RM events: watching session %u: %s", s->id, strerror(errno));
+	else
+		logmsg(2, "RM events: watching session %u", s->id);
+}
+
+static void evt_disarm(struct wsess *s)
+{
+	if (W_evt_epfd >= 0 &&
+	    epoll_ctl(W_evt_epfd, EPOLL_CTL_DEL, s->fd, NULL) < 0 && errno != ENOENT)
+		logmsg(0, "RM events: unwatching session %u: %s", s->id, strerror(errno));
+}
+
 static struct wsess *w_find(uint32_t id)
 {
 	for (int i = 0; i < MAX_WSESS; i++)
@@ -531,6 +627,10 @@ static int w_close(const struct nvpv_rmsg *m)
 			munmap(W_osd[i].va, W_osd[i].len);
 			memset(&W_osd[i], 0, sizeof(W_osd[i]));
 		}
+	/* Explicitly: epoll drops an fd only once its file is released, and
+	 * a stale entry would keep reporting this session id. */
+	if (s->nevt)
+		evt_disarm(s);
 	close(s->fd);
 	memset(s, 0, sizeof(*s));
 	return 0;
@@ -601,6 +701,29 @@ static int w_munmap(const struct nvpv_rmsg *m)
 
 /* -------------------------------------------------- ioctl: policy */
 
+/*
+ * Layouts the generated ABI does not cover (checked against nvos.h and
+ * nv-ioctl.h of 620.73.04):
+ *   NVOS41_PARAMETERS (NV_ESC_RM_GET_EVENT_DATA, 0x52), 16 bytes:
+ *     NvP64 pEvent @0 (-> NvUnixEvent, 16 bytes), NvV32 MoreEvents @8,
+ *     NvV32 status @12. No fd: it reads the queue of the fd it is issued on.
+ *   nv_ioctl_{alloc,free}_os_event_t, 16 bytes: hClient @0, hDevice @4,
+ *     fd @8, Status @12.
+ */
+#define EVT_SZ_NVOS41_PARAMETERS              16u
+#define EVT_OFF_NVOS41_PARAMETERS_pEvent      0u
+#define EVT_OFF_NVOS41_PARAMETERS_MoreEvents  8u
+#define EVT_OFF_NVOS41_PARAMETERS_status      12u
+#define EVT_SZ_NvUnixEvent                    16u
+#define EVT_OFF_os_event_Status               12u
+
+_Static_assert(NVPV_SZ_nv_ioctl_alloc_os_event_t == 16 &&
+	       NVPV_OFF_nv_ioctl_alloc_os_event_t_fd == 8 &&
+	       NVPV_SZ_nv_ioctl_free_os_event_t == 16 &&
+	       NVPV_OFF_nv_ioctl_free_os_event_t_fd == 8,
+	       "OS event ioctl layout changed: update EVT_OFF_os_event_Status");
+_Static_assert(NVPV_NV_ESC_RM_GET_EVENT_DATA == 0x52, "NV_ESC_RM_GET_EVENT_DATA");
+
 static bool rm_escape_allowed(uint32_t nr)
 {
 	switch (nr) {
@@ -617,6 +740,7 @@ static bool rm_escape_allowed(uint32_t nr)
 	case NVPV_NV_ESC_RM_ALLOC_MEMORY:    case NVPV_NV_ESC_RM_MAP_MEMORY:
 	case NVPV_NV_ESC_RM_VID_HEAP_CONTROL: case NVPV_NV_ESC_REGISTER_FD:
 	case NVPV_NV_ESC_ALLOC_OS_EVENT:     case NVPV_NV_ESC_FREE_OS_EVENT:
+	case NVPV_NV_ESC_RM_GET_EVENT_DATA:
 		return true;
 	default:
 		return false;
@@ -671,6 +795,7 @@ static uint32_t rm_fixed_size(uint32_t nr)
 	case NVPV_NV_ESC_REGISTER_FD:        return NVPV_SZ_nv_ioctl_register_fd_t;
 	case NVPV_NV_ESC_ALLOC_OS_EVENT:     return NVPV_SZ_nv_ioctl_alloc_os_event_t;
 	case NVPV_NV_ESC_FREE_OS_EVENT:      return NVPV_SZ_nv_ioctl_free_os_event_t;
+	case NVPV_NV_ESC_RM_GET_EVENT_DATA:  return EVT_SZ_NVOS41_PARAMETERS;
 	case NVPV_NV_ESC_STATUS_CODE:        return NVPV_SZ_nv_ioctl_status_code_t;
 	case NVPV_NV_ESC_CHECK_VERSION_STR:  return NVPV_SZ_nv_ioctl_rm_api_version_t;
 	case NVPV_NV_ESC_SYS_PARAMS:         return NVPV_SZ_nv_ioctl_sys_params_t;
@@ -707,6 +832,9 @@ static int expected_ptrs(uint32_t node, uint32_t nr, const uint8_t *main, uint32
 			pf[n++] = (struct ptr_field){ NVPV_AUX_PARENT_MAIN,
 						      NVPV_OFF_NVOS64_PARAMETERS_pRightsRequested };
 		}
+		break;
+	case NVPV_NV_ESC_RM_GET_EVENT_DATA:
+		pf[n++] = (struct ptr_field){ NVPV_AUX_PARENT_MAIN, EVT_OFF_NVOS41_PARAMETERS_pEvent };
 		break;
 	}
 	(void)main;
@@ -975,6 +1103,17 @@ static int w_ioctl(struct nvpv_rmsg *m)
 		}
 	}
 
+	/* GET_EVENT_DATA: the only aux is the NvUnixEvent RM writes to. */
+	if (!is_uvm && m->cmd == NVPV_NV_ESC_RM_GET_EVENT_DATA && m->naux) {
+		if (m->naux != 1 || m->aux[0].parent != NVPV_AUX_PARENT_MAIN ||
+		    m->aux[0].ptr_off != EVT_OFF_NVOS41_PARAMETERS_pEvent ||
+		    aux[0].len != EVT_SZ_NvUnixEvent) {
+			ret = -EINVAL;
+			goto out;
+		}
+		aux_ok[0] = true;
+	}
+
 	/* Reject any aux[] entry that was not explicitly validated above. */
 	for (uint32_t i = 0; i < m->naux; i++) {
 		if (!aux_ok[i]) {
@@ -1152,6 +1291,20 @@ static int w_ioctl(struct nvpv_rmsg *m)
 	if (!ret && !is_uvm && !over_quota)
 		vram_track(m, mainb.p, mainb.len, aux, vram_want);
 
+	/* RM events: watch the fd RM will signal (the issuing session's). */
+	if (!ret && !is_uvm && (m->cmd == NVPV_NV_ESC_ALLOC_OS_EVENT ||
+				m->cmd == NVPV_NV_ESC_FREE_OS_EVENT) &&
+	    !rd32(mainb.p + EVT_OFF_os_event_Status)) {   /* fixed size: 16 */
+		if (m->cmd == NVPV_NV_ESC_ALLOC_OS_EVENT)
+			evt_arm(s);
+		else if (s->nevt && !--s->nevt)
+			evt_disarm(s);
+	}
+	if (!ret && !is_uvm && m->cmd == NVPV_NV_ESC_RM_GET_EVENT_DATA)
+		logmsg(2, "session %u: event data, RM status 0x%x, more %u", m->session,
+		       rd32(mainb.p + EVT_OFF_NVOS41_PARAMETERS_status),
+		       rd32(mainb.p + EVT_OFF_NVOS41_PARAMETERS_MoreEvents));
+
 	if (!ret) {
 		memcpy(S.heap + m->arg_off, mainb.p, mainb.len);
 		for (uint32_t i = 0; i < m->naux; i++)
@@ -1319,6 +1472,7 @@ static int worker_get(uint32_t tgid)
 	}
 	if (pid == 0) {
 		close(sv[0]);
+		close(g_evt_pipe[0]);
 		for (int i = 0; i < MAX_WORKERS; i++)
 			if (M_w[i].pid)
 				close(M_w[i].sock);
@@ -1434,6 +1588,66 @@ static unsigned process_ring(void)
 		done++;
 	}
 	return done;
+}
+
+/* ------------------------------------------------------------ RM events */
+
+static uint32_t g_evt_head, g_evt_drop_seen;
+
+/* At start-up and on each guest reset (the device reset leaves page 0
+ * beyond the header alone). The magic goes last: it says the ring works. */
+static void evt_ring_init(void)
+{
+	store_rel(&g_evt->magic, 0);
+	g_evt->mask = NVPV_EVT_RING_ENTRIES - 1;
+	g_evt->drop = 0;
+	memset(g_evt->sessions, 0, sizeof(g_evt->sessions));
+	g_evt_head = 0;
+	g_evt_drop_seen = 0;
+	store_rel(&g_evt->tail, 0);
+	store_rel(&g_evt->head, 0);
+	store_rel(&g_evt->magic, NVPV_EVT_MAGIC);
+}
+
+/* Drains the session ids the workers posted into the ring. Returns true
+ * when the guest must be told (events pushed or lost). Only head and the
+ * entries are ours; tail is the guest's and is not trusted. */
+static bool evt_drain(void)
+{
+	const uint32_t mask = NVPV_EVT_RING_ENTRIES - 1;
+	uint32_t buf[256], drop = 0;
+	bool pushed = false;
+	ssize_t n;
+
+	while ((n = read(g_evt_pipe[0], buf, sizeof(buf))) > 0) {
+		for (ssize_t i = 0; i < n / (ssize_t)sizeof(buf[0]); i++) {
+			uint32_t used = g_evt_head - load_acq(&g_evt->tail);
+
+			if (used > NVPV_EVT_RING_ENTRIES) {
+				/* tail ahead of head, or garbage: start over from it. */
+				g_evt_head = load_acq(&g_evt->tail);
+				used = 0;
+			}
+			if (used == NVPV_EVT_RING_ENTRIES) {
+				drop++;
+				continue;
+			}
+			g_evt->sessions[g_evt_head & mask] = buf[i];
+			store_rel(&g_evt->head, ++g_evt_head);
+			pushed = true;
+		}
+	}
+	if (drop) {
+		__atomic_fetch_add(&g_evt->drop, drop, __ATOMIC_RELAXED);
+		logmsg(1, "RM events: ring full, %u lost", drop);
+	}
+	/* Also counts what workers lost when the pipe was full. */
+	drop = __atomic_load_n(&g_evt->drop, __ATOMIC_RELAXED);
+	if (drop != g_evt_drop_seen) {
+		g_evt_drop_seen = drop;
+		pushed = true;
+	}
+	return pushed;
 }
 
 static void read_text(const char *path, char *dst, size_t len)
@@ -1584,6 +1798,14 @@ int main(int argc, char **argv)
 	S.rsp = (struct nvpv_msg *)(S.base + NVPV_RSP_RING_OFF);
 	S.heap = S.base + NVPV_HEAP_OFF;
 	S.heap_size = S.size - NVPV_HEAP_OFF;
+	g_evt = (struct nvpv_evt_ring *)(S.base + NVPV_EVT_RING_OFF);
+	evt_ring_init();
+	/* Main keeps the write end open too: with no writer left the read end
+	 * would poll as always ready (POLLHUP). */
+	if (pipe2(g_evt_pipe, O_NONBLOCK | O_CLOEXEC) < 0) {
+		perror("event pipe");
+		return 1;
+	}
 
 	efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 	if (efd < 0 || ioctl(g_ctl_fd, NVPV_IOC_SET_DOORBELL, &efd) < 0) {
@@ -1627,13 +1849,16 @@ int main(int argc, char **argv)
 	       g_hello.nv_version, g_gpu_minor);
 
 	while (!g_stop) {
-		struct pollfd p = { .fd = efd, .events = POLLIN };
+		struct pollfd p[2] = {
+			{ .fd = efd, .events = POLLIN },
+			{ .fd = g_evt_pipe[0], .events = POLLIN },
+		};
 		uint64_t cnt;
-		uint32_t cur;
+		uint32_t cur, bits = 0;
 
-		if (poll(&p, 1, 100) < 0 && errno != EINTR)
+		if (poll(p, 2, 100) < 0 && errno != EINTR)
 			break;
-		if (p.revents & POLLIN)
+		if (p[0].revents & POLLIN)
 			(void)!read(efd, &cnt, sizeof(cnt));
 
 		cur = load_acq(&S.hdr->generation);
@@ -1645,18 +1870,25 @@ int main(int argc, char **argv)
 			gen = cur;
 			g_cmd_tail = load_acq(&S.hdr->cmd_tail);
 			g_rsp_head = load_acq(&S.hdr->rsp_head);
+			/* Workers are gone: what they posted is for the old guest. */
+			while (read(g_evt_pipe[0], &cnt, sizeof(cnt)) > 0)
+				;
+			evt_ring_init();
 			continue;
 		}
-		if (process_ring()) {
-			uint32_t bits = NVPV_IRQ_RSP;
-
+		if (process_ring())
+			bits |= NVPV_IRQ_RSP;
+		/* After process_ring: ids posted while main waited on a worker. */
+		if (evt_drain())
+			bits |= NVPV_IRQ_EVENT;
+		if (bits)
 			ioctl(g_ctl_fd, NVPV_IOC_RAISE_IRQ, &bits);
-		}
 	}
 
 	for (int i = 0; i < MAX_WORKERS; i++)
 		worker_stop(i);
 	ioctl(g_ctl_fd, NVPV_IOC_UNEXPORT_ALL);
+	store_rel(&g_evt->magic, 0);   /* no one relays events any more */
 	logmsg(0, "stopped");
 	return 0;
 }
