@@ -30,7 +30,8 @@ if [ -n "$PIN_FIRST" ]; then
 			case "$c" in "CPU "*"/KVM") n=${c#CPU }; n=${n%/KVM}; taskset -pc $((PIN_FIRST+n)) ${t##*/} >/dev/null;; esac
 		done ) &
 fi
-timeout $TMO qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp $SMP -m $MEM \
+# --foreground: QEMU sets up the terminal, and would be stopped in a background process group.
+timeout --foreground $TMO qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp $SMP -m $MEM \
   -object memory-backend-file,id=mem,size=$MEM,share=on,mem-path=$RAM_FILE -numa node,memdev=mem \
   -chardev socket,id=vfs,path="$WORK/vfs.sock" \
   -device vhost-user-fs-pci,chardev=vfs,tag=hostroot \
