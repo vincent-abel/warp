@@ -11,7 +11,9 @@ WARP (Wrapped API Relay for Paravirtualization) gives a QEMU/KVM virtual machine
 
 > **Experimental.** WARP has been tested on one machine, with an RTX 5070 Ti. It runs CUDA in Linux guests. It does not support Windows guests, and graphics (games, Vulkan) are untested.
 
-<!-- Demo video goes here: host desktop on the left, nvidia-smi and an LLM in the VM on the right. -->
+[![Demo: a 3D game runs on the host while a 35B LLM answers in the VM, on the same GPU](docs/demo.webp)](https://github.com/vincent-abel/warp/releases/download/v0.1.1/warp-demo.mp4)
+
+<sub>One RTX 5070 Ti: a 3D game on the host (left), a 35B LLM in the VM (right). Commands are typed by a script, and only the model loading is sped up. One answer at 24 tokens/s while the game renders; the [benchmark](#benchmark) adds up 3 parallel requests, with no game. [Full video](https://github.com/vincent-abel/warp/releases/download/v0.1.1/warp-demo.mp4) (50 s, no sound).</sub>
 
 ## What it is for
 
