@@ -128,4 +128,22 @@ Try one fix at a time. After two failed attempts at the same step, run step 5 an
 
 ## Report to the user
 
-Say whether each of the four checks of step 4 passed, what you installed or changed, and whether WARP is still running. If it failed, offer to draft a GitHub issue with the GPU, the driver, kernel and QEMU versions, and the end of `daemon.log`. Remove usernames and personal paths from it, and let the user post it.
+Say whether each of the four checks of step 4 passed, what you installed or changed, and whether WARP is still running.
+
+## Offer to send the result to the project
+
+Do this after the report, **whether the setup worked or failed**. WARP has been tested on very few machines, so both results are useful. It is an offer: the user decides, and "no" ends the matter.
+
+1. **Ask** the user if they want to share the result as a public GitHub issue.
+2. **If they say yes, write the issue** with the title and the content listed in [Report your result](../README.md#report-your-result). Say that an AI agent ran the setup.
+3. **Clean it.** Remove usernames, home and key paths, the hostname, IP addresses and the GPU's UUID. Never include the signing key, or a whole log file.
+4. **Show the exact title and text**, and ask if you may post it. The yes of point 1 is not enough.
+5. **Post it only after that second yes**, from the user's own account:
+
+   ```bash
+   gh issue create --repo vincent-abel/warp --title "<title>" --body-file <file>
+   ```
+
+   If `gh` is missing or not signed in, do not install it or sign in. Give the user the text and this link: https://github.com/vincent-abel/warp/issues/new
+
+If the same problem already has an open issue, tell the user and offer to add a comment there instead.

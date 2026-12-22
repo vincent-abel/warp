@@ -88,6 +88,8 @@ WARP shares my NVIDIA GPU with a QEMU/KVM virtual machine.
    Never ask for my password: give me the command to run instead.
 5. Do not change my NVIDIA driver, kernel, bootloader or Secure Boot settings.
 6. Finish with a short report: what works, what you changed, and how to stop WARP.
+7. Then offer to send the result to the project as a GitHub issue, whether it
+   worked or not. Show me the exact text first, and post it only if I say yes.
 ```
 
 The agent follows [docs/agent-setup.md](docs/agent-setup.md), which you can read first. It loads an experimental kernel module, so save your work before you say yes.
@@ -109,14 +111,19 @@ Leave CPU cores to the host: on this 6-core machine, 4 vCPUs beat 6.
 
 ## How it works
 
-```
-VM                                      HOST
-CUDA application                        relay daemon
-NVIDIA userspace (unmodified)             one sandboxed worker per guest process
-        |                                          |
-guest driver  ---- setup calls, checked ---->  NVIDIA kernel driver
-        |                                          |
-        +------ GPU work, mapped memory ------>   GPU
+```mermaid
+flowchart LR
+    subgraph vm["Virtual machine"]
+        app["CUDA application"] --> lib["NVIDIA libraries<br>(unmodified)"]
+        lib --> drv["WARP guest driver"]
+    end
+    subgraph host["Linux host"]
+        daemon["WARP relay daemon<br>(checks every call)"] --> nv["NVIDIA kernel driver"]
+        desktop["Host desktop"] --> nv
+        nv --> gpu["GPU"]
+    end
+    drv -- "setup calls" --> daemon
+    lib == "GPU work, through mapped memory" ==> gpu
 ```
 
 The guest driver provides the `/dev/nvidia*` devices that NVIDIA's libraries expect, and forwards their calls to the host. A daemon on the host checks each call and replays it on the real driver.
@@ -141,9 +148,27 @@ The design, the security model and what each milestone taught us are in [src/rel
 - `tests/vm/`: test VM, hostile-guest checks and benchmark scripts.
 - `src/guest/`, `src/daemon/`, `src/include/`: an earlier CUDA API prototype. The relay and the tests still use some of its files.
 
-## Contributing
+## Report your result
 
-Reports from other NVIDIA cards, driver versions and distributions are the most useful help right now. Open an issue with your GPU, driver, kernel and QEMU versions, and the end of the daemon log (`daemon.log` in the `WORK` directory of your config file).
+WARP has only been tested on one machine, so **every report helps, including "it works"**. [Open an issue](https://github.com/vincent-abel/warp/issues/new) titled `[Report] <GPU>, driver <version>: works` (or `fails at <step>`), with:
+
+- the output of these commands, run from the repository:
+
+  ```bash
+  nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+  uname -r
+  grep PRETTY_NAME /etc/os-release
+  qemu-system-x86_64 --version | head -n 1
+  lscpu | grep 'Model name'
+  mokutil --sb-state
+  git rev-parse --short HEAD
+  ```
+
+- the result of each check: `relay active`, `nvidia-smi`, `vecadd` and `probe`;
+- anything you had to install, change or guess;
+- if it failed: the step, the error message, and the last 30 lines of `daemon.log` (in the `WORK` directory of your config file).
+
+Issues are public: remove usernames, personal paths, the hostname and the GPU's UUID first. If you used an AI agent, it offers to write the issue for you, and only posts it if you agree.
 
 ## License
 
