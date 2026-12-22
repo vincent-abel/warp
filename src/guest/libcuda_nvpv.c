@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /*
- * libcuda_nvpv.c - libcuda.so.1 de remplacement pour l'invité.
+ * libcuda_nvpv.c - replacement libcuda.so.1 for the guest.
  *
- * Chaque appel de la Driver API devient un message nvpv_msg écrit dans
- * l'anneau de commandes de la BAR2 du périphérique PCI virtuel, suivi
- * d'une écriture dans BAR0.DOORBELL. La réponse est attendue dans
- * l'anneau de réponses (attente active courte puis sommeil).
+ * Each Driver API call becomes an nvpv_msg written to the command ring in
+ * BAR2 of the virtual PCI device, followed by a write to BAR0.DOORBELL.
+ * The response is awaited in the response ring (short busy wait, then
+ * sleep).
  *
- * Transport :
- *   - par défaut : périphérique PCI 1b36:00f0 trouvé dans /sys/bus/pci
- *     (ou NVPV_PCI=0000:00:05.0) ; resource0 et resource2 sont projetés.
- *     Nécessite root (ou un chmod des fichiers resource*).
- *   - test de bouclage sur l'hôte : NVPV_SHM_FILE=/dev/shm/nvpv-test
- *     (fichier créé par nv_virt_daemon --shm-file), pas de sonnette.
+ * Transport:
+ *   - by default: PCI device 1b36:00f0 found in /sys/bus/pci (or
+ *     NVPV_PCI=0000:00:05.0); resource0 and resource2 are mapped.
+ *     Needs root (or a chmod of the resource* files).
+ *   - loopback test on the host: NVPV_SHM_FILE=/dev/shm/nvpv-test
+ *     (file created by nv_virt_daemon --shm-file), no doorbell.
  *
- * Les appels sont sérialisés par un mutex ; le tas partagé sert de zone de
- * transit pour chaque appel (cuMemcpy* découpés à la taille du tas).
+ * Calls are serialised by a mutex; the shared heap is the staging area of
+ * each call (cuMemcpy* are split to the size of the heap).
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -46,7 +46,7 @@ struct nvpv_func_s { uint64_t id; uint32_t nparams; uint32_t psize[NVPV_MAX_KPAR
 static struct {
 	pthread_mutex_t lock;
 	bool ready;
-	volatile uint32_t *bar0;       /* NULL en mode bouclage */
+	volatile uint32_t *bar0;       /* NULL in loopback mode */
 	uint8_t *shm;
 	uint64_t shm_size;
 	struct nvpv_shm_hdr *hdr;
@@ -56,7 +56,7 @@ static struct {
 	uint32_t seq;
 } g = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
-static __thread CUcontext t_ctx;   /* contexte courant, par thread (sémantique CUDA) */
+static __thread CUcontext t_ctx;   /* current context, per thread (CUDA semantics) */
 
 static void dbg(const char *fmt, const char *arg)
 {
@@ -136,16 +136,16 @@ static CUresult transport_open(void)
 			return CUDA_ERROR_NO_DEVICE;
 		g.shm_size = (uint64_t)st.st_size;
 		g.shm = map_file(shm_file, g.shm_size);
-		dbg("mode bouclage :", shm_file);
+		dbg("loopback mode:", shm_file);
 	} else {
 		char bdf[256], path[512];
 		int fd;
 
 		if (find_pci(bdf, sizeof(bdf)))
 			return CUDA_ERROR_NO_DEVICE;
-		dbg("périphérique PCI :", bdf);
+		dbg("PCI device:", bdf);
 
-		/* Active le décodage mémoire si aucun pilote ne l'a fait. */
+		/* Enables memory decoding if no driver has done it. */
 		snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/enable", bdf);
 		fd = open(path, O_WRONLY | O_CLOEXEC);
 		if (fd >= 0) {
@@ -158,7 +158,7 @@ static CUresult transport_open(void)
 		if (!g.bar0 || g.bar0[NVPV_REG_MAGIC / 4] != NVPV_MAGIC)
 			return CUDA_ERROR_NO_DEVICE;
 		if (!(g.bar0[NVPV_REG_HOST_STATUS / 4] & NVPV_HOST_DAEMON_READY)) {
-			fprintf(stderr, "libcuda_nvpv: aucun nv_virt_daemon attaché côté hôte\n");
+			fprintf(stderr, "libcuda_nvpv: no nv_virt_daemon attached on the host\n");
 			return CUDA_ERROR_NO_DEVICE;
 		}
 		g.shm_size = g.bar0[NVPV_REG_SHM_SIZE_LO / 4] |
@@ -189,7 +189,7 @@ static uint64_t now_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
-/* Envoie une commande et attend SA réponse. Appelant : g.lock tenu. */
+/* Sends a command and waits for ITS response. Caller holds g.lock. */
 static CUresult rpc_locked(struct nvpv_msg *m)
 {
 	const uint32_t mask = NVPV_RING_ENTRIES - 1;
@@ -204,7 +204,7 @@ static CUresult rpc_locked(struct nvpv_msg *m)
 	m->seq = ++g.seq;
 	m->ctx = t_ctx ? t_ctx->id : 0;
 
-	/* Place dans l'anneau de commandes ? (toujours vrai en mode synchrone) */
+	/* Room in the command ring? (always true in synchronous mode) */
 	head = h->cmd_head;
 	while (head - __atomic_load_n(&h->cmd_tail, __ATOMIC_ACQUIRE) >= NVPV_RING_ENTRIES)
 		sched_yield();
@@ -212,11 +212,11 @@ static CUresult rpc_locked(struct nvpv_msg *m)
 	memcpy(&g.cmd[head & mask], m, sizeof(*m));
 	__atomic_store_n(&h->cmd_head, head + 1, __ATOMIC_RELEASE);
 
-	/* Sonnette : écriture MMIO piégée -> vfio -> eventfd du démon. */
+	/* Doorbell: trapped MMIO write -> vfio -> the daemon's eventfd. */
 	if (g.bar0)
 		g.bar0[NVPV_REG_DOORBELL / 4] = 1;
 
-	/* Attente : ~20 µs d'attente active, puis sommeils de 50 µs. */
+	/* Wait: ~20 µs of busy waiting, then 50 µs sleeps. */
 	t0 = now_ns();
 	rtail = h->rsp_tail;
 	while (__atomic_load_n(&h->rsp_head, __ATOMIC_ACQUIRE) == rtail) {
@@ -235,7 +235,7 @@ static CUresult rpc_locked(struct nvpv_msg *m)
 		g.bar0[NVPV_REG_IRQ_ACK / 4] = NVPV_IRQ_RSP;
 
 	if (m->seq != g.seq)
-		return CUDA_ERROR_UNKNOWN;     /* désynchronisation du protocole */
+		return CUDA_ERROR_UNKNOWN;     /* protocol out of sync */
 	return (CUresult)m->status;
 }
 
@@ -314,7 +314,7 @@ EXPORT CUresult cuGetErrorName(CUresult e, const char **pstr)
 			return CUDA_SUCCESS;
 		}
 	}
-	*pstr = "CUDA_ERROR_(hôte)";   /* code transmis tel quel par l'hôte */
+	*pstr = "CUDA_ERROR_(host)";   /* code passed through unchanged by the host */
 	return CUDA_SUCCESS;
 }
 
@@ -356,7 +356,7 @@ EXPORT CUresult cuDeviceGetName(char *name, int len, CUdevice dev)
 		len = 256;
 	pthread_mutex_lock(&g.lock);
 	m.a[0] = (uint64_t)dev;
-	m.a[1] = 0;              /* début du tas */
+	m.a[1] = 0;              /* start of the heap */
 	m.a[2] = (uint64_t)len;
 	r = rpc_locked(&m);
 	if (r == CUDA_SUCCESS) {
@@ -415,7 +415,7 @@ EXPORT CUresult cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev)
 		return r;
 	}
 	c->id = m.a[0];
-	t_ctx = c;                 /* comme CUDA : le nouveau contexte devient courant */
+	t_ctx = c;                 /* like CUDA: the new context becomes current */
 	*pctx = c;
 	return CUDA_SUCCESS;
 }
@@ -472,9 +472,9 @@ EXPORT CUresult cuMemGetInfo(size_t *free_bytes, size_t *total_bytes)
 }
 
 /*
- * cuModuleLoadData : PTX (texte terminé par NUL) uniquement en v1.
- * Un cubin/fatbin binaire n'a pas de longueur explicite dans l'API ; il
- * faudrait analyser son en-tête ELF/fatbin pour la connaître.
+ * cuModuleLoadData: PTX only (NUL-terminated text) in v1.
+ * A binary cubin/fatbin has no explicit length in the API; its ELF/fatbin
+ * header would have to be parsed to know it.
  */
 EXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image)
 {
@@ -584,8 +584,8 @@ EXPORT CUresult cuMemFree(CUdeviceptr dptr)
 	return rpc(&m);
 }
 
-/* Les copies passent par le tas partagé, par morceaux de sa taille.
- * Côté hôte, le tas est épinglé : le GPU y lit/écrit en DMA direct. */
+/* Copies go through the shared heap, in chunks of its size.
+ * On the host, the heap is pinned: the GPU reads/writes it by direct DMA. */
 EXPORT CUresult cuMemcpyHtoD(CUdeviceptr dst, const void *src, size_t bytes)
 {
 	CUresult r = CUDA_SUCCESS;
@@ -646,12 +646,12 @@ EXPORT CUresult cuLaunchKernel(CUfunction f,
 	if (!f)
 		return CUDA_ERROR_INVALID_HANDLE;
 	if (stream || extra)
-		return CUDA_ERROR_NOT_SUPPORTED;     /* v1 : flux NULL, pas de "extra" */
+		return CUDA_ERROR_NOT_SUPPORTED;     /* v1: NULL stream, no "extra" */
 	if (f->nparams && !params)
 		return CUDA_ERROR_INVALID_VALUE;
 
 	pthread_mutex_lock(&g.lock);
-	/* Paramètres empaquetés bout à bout selon les tailles fournies par l'hôte. */
+	/* Parameters packed end to end, using the sizes given by the host. */
 	for (uint32_t i = 0; i < f->nparams; i++) {
 		if (off + f->psize[i] > g.heap_size) {
 			pthread_mutex_unlock(&g.lock);
@@ -672,7 +672,7 @@ EXPORT CUresult cuLaunchKernel(CUfunction f,
 	return r;
 }
 
-/* Alias versionnés : symboles qu'émettent les en-têtes CUDA réels. */
+/* Versioned aliases: symbols emitted by the real CUDA headers. */
 EXPORT CUresult cuDeviceTotalMem_v2(size_t *, CUdevice) __attribute__((alias("cuDeviceTotalMem")));
 EXPORT CUresult cuCtxCreate_v2(CUcontext *, unsigned int, CUdevice) __attribute__((alias("cuCtxCreate")));
 EXPORT CUresult cuCtxDestroy_v2(CUcontext) __attribute__((alias("cuCtxDestroy")));

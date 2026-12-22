@@ -1,15 +1,15 @@
 /* SPDX-License-Identifier: (GPL-2.0 WITH Linux-syscall-note) OR MIT */
 /*
- * nvpv_uapi.h - ioctl du périphérique de contrôle hôte /dev/nvpv,
- * utilisé uniquement par nv_virt_daemon (jamais par QEMU ni l'invité).
+ * nvpv_uapi.h - ioctls of the host control device /dev/nvpv, used only
+ * by the host daemons (never by QEMU or the guest).
  *
- * Séquence du démon :
+ * Daemon sequence:
  *   fd = open("/dev/nvpv")
- *   ioctl(fd, NVPV_IOC_ATTACH, {uuid de l'instance mdev})
+ *   ioctl(fd, NVPV_IOC_ATTACH, {uuid of the mdev instance})
  *   ioctl(fd, NVPV_IOC_GET_INFO, &info)
  *   shm = mmap(NULL, info.shm_size, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)
- *   ioctl(fd, NVPV_IOC_SET_DOORBELL, &efd)   // eventfd signalé à chaque doorbell
- *   boucle : poll(efd) -> traite l'anneau -> ioctl(fd, NVPV_IOC_RAISE_IRQ, &bits)
+ *   ioctl(fd, NVPV_IOC_SET_DOORBELL, &efd)   // eventfd signalled on each doorbell
+ *   loop: poll(efd) -> process the ring -> ioctl(fd, NVPV_IOC_RAISE_IRQ, &bits)
  */
 #ifndef NVPV_UAPI_H
 #define NVPV_UAPI_H
@@ -25,13 +25,13 @@
 #define NVPV_CTL_NAME "nvpv"
 
 struct nvpv_attach {
-	char uuid[40];  /* "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", terminé par NUL */
+	char uuid[40];  /* "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", NUL-terminated */
 };
 
 struct nvpv_info {
 	__u64 shm_size;
 	__u32 version;
-	__u32 vfio_open;  /* 1 si QEMU a ouvert le périphérique vfio */
+	__u32 vfio_open;  /* 1 if QEMU has opened the vfio device */
 };
 
 #define NVPV_IOC_MAGIC        'N'

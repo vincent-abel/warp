@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /*
- * nv_virt_daemon.c - Démon hôte : exécute sur le GPU hôte les commandes
- * CUDA sérialisées par l'invité dans la mémoire partagée de nvpv.
+ * nv_virt_daemon.c - Host daemon: runs on the host GPU the CUDA commands
+ * that the guest serialises into nvpv's shared memory.
  *
- * Un démon par VM (par instance mdev). Il tourne comme un processus CUDA
- * ordinaire : le pilote NVIDIA hôte l'isole du compositeur Wayland/X11
- * (espace d'adressage GPU propre, ordonnancement par time-slicing).
+ * One daemon per VM (per mdev instance). It runs as an ordinary CUDA
+ * process: the host NVIDIA driver isolates it from the Wayland/X11
+ * compositor (its own GPU address space, time-sliced scheduling).
  *
- * Règle de sécurité : tout ce qui vient de la mémoire partagée est hostile.
- *  - chaque message est copié localement AVANT validation (pas de double
- *    lecture : l'invité peut réécrire l'anneau pendant le traitement) ;
- *  - aucun pointeur hôte n'est jamais exposé : contextes, modules et
- *    fonctions sont des indices dans une table locale typée ;
- *  - les adresses device des memcpy sont vérifiées contre la table des
- *    allocations de CE contexte ;
- *  - un quota mémoire protège la VRAM du bureau hôte.
+ * Security rule: everything that comes from shared memory is hostile.
+ *  - each message is copied locally BEFORE validation (no double fetch:
+ *    the guest can rewrite the ring during processing);
+ *  - no host pointer is ever exposed: contexts, modules and functions are
+ *    indices into a typed local table;
+ *  - the device addresses of memcpys are checked against the allocation
+ *    table of THIS context;
+ *  - a memory quota protects the host desktop's VRAM.
  *
- * Compilation : voir Makefile (gcc -I/usr/local/cuda/include ... -lcuda).
+ * Build: see the Makefile (gcc -I/usr/local/cuda/include ... -lcuda).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -45,7 +45,7 @@
 #define MAX_PARAM_BYTES 4096
 #define MAX_MODULE_SIZE (256u << 20)
 
-/* ------------------------------------------------------------ journal */
+/* ---------------------------------------------------------------- log */
 
 static int g_verbose;
 
@@ -70,30 +70,30 @@ static const char *cuerr(CUresult r)
 	return s ? s : "CUDA_ERROR_?";
 }
 
-/* ---------------------------------------------------- tables d'objets */
+/* ------------------------------------------------------ object tables */
 
 enum htype { H_FREE = 0, H_CTX, H_MODULE, H_FUNC };
 
 struct handle {
 	enum htype type;
-	uint32_t owner;            /* indice du contexte propriétaire (0 si ctx) */
-	uint32_t parent;           /* H_FUNC : indice du module d'origine */
+	uint32_t owner;            /* index of the owning context (0 for a ctx) */
+	uint32_t parent;           /* H_FUNC: index of the module it comes from */
 	union {
 		CUcontext ctx;
 		CUmodule mod;
 		CUfunction fn;
 	} u;
-	uint32_t nparams;          /* pour H_FUNC */
+	uint32_t nparams;          /* for H_FUNC */
 	uint32_t psize[NVPV_MAX_KPARAMS];
 };
 
 struct alloc {
-	CUdeviceptr ptr;           /* 0 = libre */
+	CUdeviceptr ptr;           /* 0 = free */
 	size_t size;
-	uint32_t owner;            /* indice du contexte */
+	uint32_t owner;            /* index of the context */
 };
 
-static struct handle g_h[MAX_HANDLES];   /* indice 0 réservé : poignée nulle */
+static struct handle g_h[MAX_HANDLES];   /* index 0 reserved: null handle */
 static struct alloc *g_allocs;
 static size_t g_used_bytes, g_quota_bytes;
 
@@ -120,7 +120,7 @@ static struct handle *h_get(uint64_t id, enum htype t)
 	return &g_h[id];
 }
 
-/* Libère toutes les entrées locales appartenant à un contexte détruit. */
+/* Frees all local entries that belong to a destroyed context. */
 static void forget_ctx(uint32_t ctx_id)
 {
 	for (uint32_t i = 1; i < MAX_HANDLES; i++)
@@ -146,7 +146,7 @@ static void destroy_all(void)
 	g_used_bytes = 0;
 }
 
-/* [dptr, dptr+size) doit tenir dans UNE allocation du contexte owner. */
+/* [dptr, dptr+size) must fit in ONE allocation of the owner context. */
 static bool dptr_ok(uint32_t owner, uint64_t dptr, uint64_t size)
 {
 	for (size_t i = 0; i < MAX_ALLOCS; i++) {
@@ -161,7 +161,7 @@ static bool dptr_ok(uint32_t owner, uint64_t dptr, uint64_t size)
 	return false;
 }
 
-/* ------------------------------------------------- mémoire partagée */
+/* ---------------------------------------------------- shared memory */
 
 struct shm {
 	uint8_t *base;
@@ -180,7 +180,7 @@ static bool heap_ok(const struct shm *s, uint64_t off, uint64_t len)
 static uint32_t load_acq(const uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static void store_rel(uint32_t *p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 
-/* -------------------------------------------------- exécution CUDA */
+/* -------------------------------------------------- CUDA execution */
 
 static CUresult bind_ctx(uint64_t ctx_id, uint32_t *owner)
 {
@@ -219,8 +219,8 @@ static CUresult op_module_get_function(const struct shm *s, uint32_t owner,
 	f->u.fn = fn;
 	f->parent = (uint32_t)c->a[0];
 
-	/* Signature réelle du noyau : l'invité ne connaît pas les tailles des
-	 * paramètres pointés par kernelParams[], on les lui renvoie. */
+	/* Actual signature of the kernel: the guest does not know the sizes of
+	 * the parameters that kernelParams[] points to, so we return them. */
 	for (f->nparams = 0; f->nparams < NVPV_MAX_KPARAMS; f->nparams++) {
 		size_t poff, psz;
 
@@ -231,7 +231,7 @@ static CUresult op_module_get_function(const struct shm *s, uint32_t owner,
 	}
 	r->a[0] = id;
 	r->a[1] = f->nparams;
-	logmsg(1, "fonction '%s' : %u paramètres", name, f->nparams);
+	logmsg(1, "function '%s': %u parameters", name, f->nparams);
 	return CUDA_SUCCESS;
 }
 
@@ -250,7 +250,7 @@ static CUresult op_launch(const struct shm *s, uint32_t owner, const struct nvpv
 		if (c->a[i] == 0 || c->a[i] > 0x7fffffffu)
 			return CUDA_ERROR_INVALID_VALUE;
 
-	/* Copie locale puis découpage selon NOS tailles, pas celles de l'invité. */
+	/* Local copy, then split by OUR sizes, not the guest's. */
 	memcpy(pbuf, s->heap + c->a[8], plen);
 	for (uint32_t i = 0; i < f->nparams; i++) {
 		if (f->psize[i] > plen - off)
@@ -259,9 +259,9 @@ static CUresult op_launch(const struct shm *s, uint32_t owner, const struct nvpv
 		off += f->psize[i];
 	}
 
-	/* Les pointeurs device contenus dans les paramètres ne peuvent pas être
-	 * validés ici : le noyau GPU s'exécute dans l'espace d'adressage GPU de
-	 * CE processus (contextes de cette seule VM), la MMU GPU fait le reste. */
+	/* The device pointers inside the parameters cannot be validated here:
+	 * the GPU kernel runs in the GPU address space of THIS process
+	 * (contexts of this VM only), and the GPU MMU does the rest. */
 	return cuLaunchKernel(f->u.fn,
 			      (unsigned)c->a[1], (unsigned)c->a[2], (unsigned)c->a[3],
 			      (unsigned)c->a[4], (unsigned)c->a[5], (unsigned)c->a[6],
@@ -278,7 +278,7 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 		return CUDA_SUCCESS;
 
 	case NVPV_OP_INIT:
-		return CUDA_SUCCESS;          /* cuInit déjà fait côté hôte */
+		return CUDA_SUCCESS;          /* cuInit already done on the host */
 
 	case NVPV_OP_DRIVER_VERSION: {
 		int v = 0;
@@ -288,7 +288,7 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 		return res;
 	}
 	case NVPV_OP_DEVICE_COUNT:
-		r->a[0] = 1;                  /* l'invité ne voit QUE le GPU délégué */
+		r->a[0] = 1;                  /* the guest ONLY sees the shared GPU */
 		return CUDA_SUCCESS;
 
 	case NVPV_OP_DEVICE_GET:
@@ -339,7 +339,7 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 		id = h_new(H_CTX, 0);
 		if (!id)
 			return CUDA_ERROR_OUT_OF_MEMORY;
-		/* Seuls les drapeaux d'ordonnancement CPU sont acceptés. */
+		/* Only the CPU scheduling flags are accepted. */
 		res = cuCtxCreate(&ctx, NULL, (unsigned)(c->a[0] & CU_CTX_SCHED_MASK), g_dev);
 		if (res != CUDA_SUCCESS) {
 			g_h[id].type = H_FREE;
@@ -347,7 +347,7 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 		}
 		g_h[id].u.ctx = ctx;
 		r->a[0] = id;
-		logmsg(1, "contexte %llu créé", (unsigned long long)id);
+		logmsg(1, "context %llu created", (unsigned long long)id);
 		return CUDA_SUCCESS;
 	}
 	case NVPV_OP_CTX_DESTROY: {
@@ -361,8 +361,8 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 	}
 	}
 
-	/* Toutes les opérations suivantes s'exécutent dans le contexte courant
-	 * de l'invité, transmis dans chaque message. */
+	/* All the following operations run in the guest's current context,
+	 * sent in each message. */
 	res = bind_ctx(c->ctx, &owner);
 	if (res != CUDA_SUCCESS)
 		return res;
@@ -378,7 +378,7 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 
 		if (!len || len > MAX_MODULE_SIZE || !heap_ok(s, off, len))
 			return CUDA_ERROR_INVALID_VALUE;
-		/* Copie locale + NUL final : le PTX doit être une chaîne terminée. */
+		/* Local copy + final NUL: the PTX must be a terminated string. */
 		img = malloc(len + 1);
 		if (!img)
 			return CUDA_ERROR_OUT_OF_MEMORY;
@@ -403,7 +403,7 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 		if (!m || m->owner != owner)
 			return CUDA_ERROR_INVALID_HANDLE;
 		res = cuModuleUnload(m->u.mod);
-		/* Les fonctions issues de ce module deviennent invalides. */
+		/* The functions of this module become invalid. */
 		for (uint32_t i = 1; i < MAX_HANDLES; i++)
 			if (g_h[i].type == H_FUNC && g_h[i].parent == c->a[0])
 				g_h[i].type = H_FREE;
@@ -421,7 +421,7 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 		if (!size)
 			return CUDA_ERROR_INVALID_VALUE;
 		if (size > g_quota_bytes - g_used_bytes)
-			return CUDA_ERROR_OUT_OF_MEMORY;   /* quota VM */
+			return CUDA_ERROR_OUT_OF_MEMORY;   /* VM quota */
 		for (i = 0; i < MAX_ALLOCS && g_allocs[i].ptr; i++)
 			;
 		if (i == MAX_ALLOCS)
@@ -448,7 +448,7 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 	case NVPV_OP_MEMCPY_HTOD:
 		if (!heap_ok(s, c->a[1], c->a[2]) || !dptr_ok(owner, c->a[0], c->a[2]))
 			return CUDA_ERROR_INVALID_VALUE;
-		/* Tas enregistré via cuMemHostRegister : DMA direct, zéro copie CPU. */
+		/* Heap registered through cuMemHostRegister: direct DMA, zero CPU copy. */
 		return cuMemcpyHtoD(c->a[0], s->heap + c->a[1], c->a[2]);
 
 	case NVPV_OP_MEMCPY_DTOH:
@@ -473,10 +473,10 @@ static CUresult execute(const struct shm *s, const struct nvpv_msg *c, struct nv
 	return CUDA_ERROR_NOT_SUPPORTED;
 }
 
-/* ----------------------------------------------------- boucle d'anneau */
+/* ----------------------------------------------------------- ring loop */
 
-/* Traite toutes les commandes en attente. Retourne le nombre de réponses
- * publiées (pour savoir s'il faut lever une interruption). */
+/* Processes all pending commands. Returns the number of responses
+ * published (to know whether an interrupt must be raised). */
 static unsigned process_ring(struct shm *s)
 {
 	struct nvpv_shm_hdr *h = s->hdr;
@@ -487,7 +487,7 @@ static unsigned process_ring(struct shm *s)
 	unsigned done = 0;
 
 	if (head - tail > NVPV_RING_ENTRIES) {
-		logmsg(0, "anneau incohérent (head=%u tail=%u) : commandes ignorées", head, tail);
+		logmsg(0, "inconsistent ring (head=%u tail=%u): commands ignored", head, tail);
 		store_rel(&h->cmd_tail, head);
 		return 0;
 	}
@@ -495,11 +495,11 @@ static unsigned process_ring(struct shm *s)
 	while (tail != head) {
 		struct nvpv_msg c, r;
 
-		/* Anneau de réponses plein : on attend que l'invité consomme. */
+		/* Response ring full: wait for the guest to consume. */
 		if (rhead - load_acq(&h->rsp_tail) >= NVPV_RING_ENTRIES)
 			break;
 
-		memcpy(&c, &s->cmd[tail & mask], sizeof(c));   /* copie AVANT usage */
+		memcpy(&c, &s->cmd[tail & mask], sizeof(c));   /* copy BEFORE use */
 		memset(&r, 0, sizeof(r));
 		r.opcode = c.opcode;
 		r.seq = c.seq;
@@ -526,17 +526,17 @@ static void usage(const char *argv0)
 {
 	fprintf(stderr,
 		"usage: %s --uuid UUID [--device N] [--mem-quota-mb MB] [-v]\n"
-		"  --uuid          UUID de l'instance mdev nv_paravirt_mdev\n"
-		"  --device        ordinal CUDA du GPU hôte délégué (défaut 0)\n"
-		"  --mem-quota-mb  VRAM maximale pour la VM (défaut 4096)\n"
-		"  --shm-file F    test de bouclage sur l'hôte, sans module ni VM :\n"
-		"                  F (ex. /dev/shm/nvpv-test) remplace /dev/nvpv,\n"
-		"                  le client utilise NVPV_SHM_FILE=F\n"
-		"  --shm-mb N      taille de F en MiB (défaut 64)\n", argv0);
+		"  --uuid          UUID of the nv_paravirt_mdev instance\n"
+		"  --device        CUDA ordinal of the host GPU to share (default 0)\n"
+		"  --mem-quota-mb  maximum VRAM for the VM (default 4096)\n"
+		"  --shm-file F    loopback test on the host, without the module or a VM:\n"
+		"                  F (e.g. /dev/shm/nvpv-test) replaces /dev/nvpv,\n"
+		"                  the client uses NVPV_SHM_FILE=F\n"
+		"  --shm-mb N      size of F in MiB (default 64)\n", argv0);
 }
 
 #define CK(call) do { CUresult _r = (call); if (_r != CUDA_SUCCESS) { \
-	logmsg(0, "%s : %s", #call, cuerr(_r)); return 1; } } while (0)
+	logmsg(0, "%s: %s", #call, cuerr(_r)); return 1; } } while (0)
 
 int main(int argc, char **argv)
 {
@@ -581,7 +581,7 @@ int main(int argc, char **argv)
 		return 1;
 
 	if (shm_file) {
-		/* Mode bouclage : on joue aussi le rôle du module noyau. */
+		/* Loopback mode: we also play the role of the kernel module. */
 		int sfd = open(shm_file, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
 
 		if (shm_mb < 1 || shm_mb > 1024 || sfd < 0 ||
@@ -608,7 +608,7 @@ int main(int argc, char **argv)
 		goto mapped;
 	}
 
-	/* 1. Attache à l'instance mdev et projection de la BAR2. */
+	/* 1. Attach to the mdev instance and map BAR2. */
 	fd = open("/dev/" NVPV_CTL_NAME, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		perror("open /dev/nvpv");
@@ -631,58 +631,58 @@ int main(int argc, char **argv)
 	s.hdr = (struct nvpv_shm_hdr *)s.base;
 mapped:
 	if (s.hdr->magic != NVPV_MAGIC || s.hdr->version != NVPV_VERSION) {
-		logmsg(0, "en-tête shm invalide");
+		logmsg(0, "invalid shm header");
 		return 1;
 	}
-	/* Disposition fixée par le protocole : on n'utilise PAS les offsets
-	 * de l'en-tête, que l'invité pourrait avoir réécrits. */
+	/* Layout fixed by the protocol: we do NOT use the offsets in the
+	 * header, which the guest could have rewritten. */
 	s.cmd = (struct nvpv_msg *)(s.base + NVPV_CMD_RING_OFF);
 	s.rsp = (struct nvpv_msg *)(s.base + NVPV_RSP_RING_OFF);
 	s.heap = s.base + NVPV_HEAP_OFF;
 	s.heap_size = s.size - NVPV_HEAP_OFF;
 
-	/* 2. Sonnette : eventfd signalé par le noyau à chaque écriture DOORBELL. */
+	/* 2. Doorbell: eventfd signalled by the kernel on each DOORBELL write. */
 	efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 	if (efd < 0 || (fd >= 0 && ioctl(fd, NVPV_IOC_SET_DOORBELL, &efd) < 0)) {
 		perror("doorbell");
 		return 1;
 	}
 
-	/* 3. CUDA hôte : contexte primaire pour l'enregistrement du tas. */
+	/* 3. Host CUDA: primary context for the heap registration. */
 	CK(cuInit(0));
 	CK(cuDeviceGet(&g_dev, g_dev_ordinal));
 	{
 		char name[128];
 
 		CK(cuDeviceGetName(name, sizeof(name), g_dev));
-		logmsg(0, "GPU délégué : %s (ordinal %d), quota %lu MiB, BAR2 %llu MiB",
+		logmsg(0, "shared GPU: %s (ordinal %d), quota %lu MiB, BAR2 %llu MiB",
 		       name, g_dev_ordinal, quota_mb, (unsigned long long)(s.size >> 20));
 	}
 	CK(cuDevicePrimaryCtxRetain(&primary, g_dev));
 	CK(cuCtxSetCurrent(primary));
-	/* Épingle les pages de la BAR2 : les memcpy deviennent des DMA directs
-	 * depuis la mémoire que l'invité voit (zéro copie côté hôte). */
+	/* Pin the BAR2 pages: memcpys become direct DMAs from the memory that
+	 * the guest sees (zero copy on the host). */
 	if (cuMemHostRegister(s.heap, s.heap_size, CU_MEMHOSTREGISTER_PORTABLE) == CUDA_SUCCESS) {
 		registered = true;
-		logmsg(0, "tas partagé épinglé (DMA direct)");
+		logmsg(0, "shared heap pinned (direct DMA)");
 	} else {
-		logmsg(0, "cuMemHostRegister refusé : copies via tampon de transit du pilote");
+		logmsg(0, "cuMemHostRegister refused: copies go through the driver's staging buffer");
 	}
 
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
 
 	gen = __atomic_load_n(&s.hdr->generation, __ATOMIC_ACQUIRE);
-	logmsg(0, "prêt (génération %u), en attente de l'invité", gen);
+	logmsg(0, "ready (generation %u), waiting for the guest", gen);
 
-	/* 4. Boucle : réveil sur sonnette, sinon re-scan toutes les 100 ms
-	 *    (filet de sécurité si une sonnette a été manquée). */
+	/* 4. Loop: wake up on the doorbell, otherwise scan again every 100 ms
+	 *    (safety net in case a doorbell was missed). */
 	while (!g_stop) {
 		struct pollfd p = { .fd = efd, .events = POLLIN };
 		uint32_t cur;
 		uint64_t cnt;
 
-		/* En bouclage il n'y a pas de sonnette : scrutation à 1 ms. */
+		/* Loopback has no doorbell: poll every 1 ms. */
 		if (poll(&p, 1, fd >= 0 ? 100 : 1) < 0 && errno != EINTR)
 			break;
 		if (p.revents & POLLIN)
@@ -690,9 +690,9 @@ mapped:
 
 		cur = __atomic_load_n(&s.hdr->generation, __ATOMIC_ACQUIRE);
 		if (cur != gen) {
-			/* Reset du périphérique (reboot VM) : tout ce que l'invité avait
-			 * alloué sur le GPU est rendu à l'hôte. */
-			logmsg(0, "reset invité (génération %u -> %u) : libération GPU", gen, cur);
+			/* Device reset (VM reboot): everything that the guest had
+			 * allocated on the GPU goes back to the host. */
+			logmsg(0, "guest reset (generation %u -> %u): releasing the GPU", gen, cur);
 			cuCtxSetCurrent(primary);
 			destroy_all();
 			gen = cur;
@@ -708,7 +708,7 @@ mapped:
 		}
 	}
 
-	logmsg(0, "arrêt");
+	logmsg(0, "stopped");
 	cuCtxSetCurrent(primary);
 	destroy_all();
 	if (registered)

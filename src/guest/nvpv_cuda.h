@@ -1,13 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /*
- * nvpv_cuda.h - Sous-ensemble de la CUDA Driver API fourni par la
- * libcuda.so.1 paravirtualisée de l'invité. Déclarations écrites à la
- * main (pas de copie de cuda.h) ; les valeurs numériques des codes
- * d'erreur et la sémantique suivent la documentation publique CUDA.
+ * nvpv_cuda.h - Subset of the CUDA Driver API provided by the guest's
+ * paravirtualized libcuda.so.1. Declarations written by hand (not copied
+ * from cuda.h); the numeric values of the error codes and the semantics
+ * follow the public CUDA documentation.
  *
- * Limites v1 : un seul GPU visible, flux NULL uniquement, appels
- * synchrones, pas de cuGetProcAddress (donc pas de libcudart / nvcc
- * runtime API : les programmes doivent utiliser la Driver API).
+ * v1 limits: a single visible GPU, NULL stream only, synchronous calls,
+ * no cuGetProcAddress (so no libcudart / nvcc runtime API: programs must
+ * use the Driver API).
  */
 #ifndef NVPV_CUDA_H
 #define NVPV_CUDA_H

@@ -1,27 +1,27 @@
 /* SPDX-License-Identifier: (GPL-2.0 OR MIT) */
 /*
- * nvpv_proto.h - Protocole partagé entre :
- *   - le module noyau hôte   (nv_paravirt_mdev.ko)
- *   - le démon hôte          (nv_virt_daemon)
- *   - la bibliothèque invitée (libcuda.so.1 de remplacement)
+ * nvpv_proto.h - Protocol shared by:
+ *   - the host kernel module (nv_paravirt_mdev.ko)
+ *   - the host daemon        (nv_virt_daemon)
+ *   - the guest library      (replacement libcuda.so.1)
  *
- * Ce fichier ne dépend que de types à taille fixe : il compile en
- * espace noyau (<linux/types.h>) comme en espace utilisateur (<stdint.h>).
+ * This file only uses fixed-size types: it compiles in kernel space
+ * (<linux/types.h>) as well as in user space (<stdint.h>).
  *
- * Périphérique PCI virtuel exposé à l'invité :
+ * Virtual PCI device shown to the guest:
  *
- *   BAR0  4 KiB, MMIO piégé (chaque accès = sortie VM -> QEMU -> module)
- *         registres de contrôle, dont la sonnette (doorbell).
- *   BAR2  N MiB, 64 bits préfetchable, mmap direct (aucune sortie VM)
- *         = mémoire partagée invité <-> démon : en-tête, 2 anneaux, tas.
+ *   BAR0  4 KiB, trapped MMIO (each access = VM exit -> QEMU -> module)
+ *         control registers, including the doorbell.
+ *   BAR2  N MiB, 64-bit prefetchable, direct mmap (no VM exit)
+ *         = memory shared by guest and daemon: header, 2 rings, heap.
  *
- * Disposition de BAR2 :
+ * BAR2 layout:
  *
  *   0x00000  struct nvpv_shm_hdr       (1 page)
- *   0x00200  struct nvpv_evt_ring      (dans la page 0) hôte -> invité
- *   0x01000  anneau de commandes       (NVPV_RING_ENTRIES x 256 o) invité -> hôte
- *   0x11000  anneau de réponses        (NVPV_RING_ENTRIES x 256 o) hôte  -> invité
- *   0x21000  tas de données            (reste de la BAR)
+ *   0x00200  struct nvpv_evt_ring      (inside page 0) host -> guest
+ *   0x01000  command ring              (NVPV_RING_ENTRIES x 256 bytes) guest -> host
+ *   0x11000  response ring             (NVPV_RING_ENTRIES x 256 bytes) host  -> guest
+ *   0x21000  data heap                 (rest of the BAR)
  */
 #ifndef NVPV_PROTO_H
 #define NVPV_PROTO_H
@@ -46,15 +46,15 @@ typedef uint64_t nvpv_u64;
 #endif
 
 /*
- * Identifiants PCI. 0x1b36 est le vendeur "Red Hat, Inc." utilisé par
- * les périphériques QEMU ; 0x00f0 n'y est pas attribué à ce jour.
- * Usage de laboratoire uniquement : changer avant toute diffusion.
+ * PCI IDs. 0x1b36 is the "Red Hat, Inc." vendor used by QEMU devices;
+ * 0x00f0 is not assigned there so far.
+ * Laboratory use only: change it before any wide distribution.
  */
 #define NVPV_PCI_VENDOR_ID      0x1b36
 #define NVPV_PCI_DEVICE_ID      0x00f0
 #define NVPV_PCI_CLASS          0x038000   /* Display controller, other */
 
-#define NVPV_MAGIC              0x5650564eu /* "NVPV" en little-endian */
+#define NVPV_MAGIC              0x5650564eu /* "NVPV" in little-endian */
 #define NVPV_VERSION            1u
 
 /* ---------------------------------------------------------------- BAR0 */
@@ -62,19 +62,19 @@ typedef uint64_t nvpv_u64;
 
 #define NVPV_REG_MAGIC          0x00 /* RO  NVPV_MAGIC                         */
 #define NVPV_REG_VERSION        0x04 /* RO  NVPV_VERSION                       */
-#define NVPV_REG_SHM_SIZE_LO    0x08 /* RO  taille de BAR2                     */
+#define NVPV_REG_SHM_SIZE_LO    0x08 /* RO  size of BAR2                       */
 #define NVPV_REG_SHM_SIZE_HI    0x0c /* RO                                     */
-#define NVPV_REG_DOORBELL       0x10 /* WO  toute écriture réveille le démon   */
-#define NVPV_REG_IRQ_STATUS     0x14 /* RO  bits d'interruption en attente     */
-#define NVPV_REG_IRQ_ACK        0x18 /* WO  écrire 1 efface le bit             */
+#define NVPV_REG_DOORBELL       0x10 /* WO  any write wakes the daemon         */
+#define NVPV_REG_IRQ_STATUS     0x14 /* RO  pending interrupt bits             */
+#define NVPV_REG_IRQ_ACK        0x18 /* WO  writing 1 clears the bit           */
 #define NVPV_REG_HOST_STATUS    0x1c /* RO  NVPV_HOST_*                        */
 
-#define NVPV_IRQ_RSP            (1u << 0) /* réponses disponibles */
-#define NVPV_IRQ_EVENT          (1u << 1) /* événements RM : anneau d'événements */
-#define NVPV_HOST_DAEMON_READY  (1u << 0) /* un démon est attaché */
+#define NVPV_IRQ_RSP            (1u << 0) /* responses available */
+#define NVPV_IRQ_EVENT          (1u << 1) /* RM events: event ring */
+#define NVPV_HOST_DAEMON_READY  (1u << 0) /* a daemon is attached */
 
 /* ---------------------------------------------------------------- BAR2 */
-#define NVPV_RING_ENTRIES       256u                /* puissance de 2 */
+#define NVPV_RING_ENTRIES       256u                /* power of 2 */
 #define NVPV_MSG_SIZE           256u
 #define NVPV_HDR_OFF            0x00000u
 #define NVPV_CMD_RING_OFF       0x01000u
@@ -82,13 +82,13 @@ typedef uint64_t nvpv_u64;
 #define NVPV_HEAP_OFF           (NVPV_RSP_RING_OFF + NVPV_RING_ENTRIES * NVPV_MSG_SIZE)
 
 /*
- * En-tête de la mémoire partagée. Chaque indice vit sur sa propre ligne
- * de cache (64 o) et n'a qu'un seul écrivain :
- *   cmd_head : invité   cmd_tail : démon
- *   rsp_head : démon    rsp_tail : invité
- * Les indices sont des compteurs libres (u32) ; position = idx & (N-1).
- * Producteur : écrit l'entrée, puis publie head avec une barrière release.
- * Consommateur : lit head avec acquire, consomme, publie tail en release.
+ * Shared memory header. Each index has its own cache line (64 bytes) and
+ * a single writer:
+ *   cmd_head: guest     cmd_tail: daemon
+ *   rsp_head: daemon    rsp_tail: guest
+ * Indices are free-running counters (u32); position = idx & (N-1).
+ * Producer: writes the entry, then publishes head with a release barrier.
+ * Consumer: reads head with acquire, consumes, publishes tail with release.
  */
 struct nvpv_shm_hdr {
 	nvpv_u32 magic;
@@ -99,8 +99,8 @@ struct nvpv_shm_hdr {
 	nvpv_u64 rsp_ring_off;
 	nvpv_u64 heap_off;
 	nvpv_u64 heap_size;
-	/* Incrémenté par le noyau à chaque reset du périphérique (reboot VM) :
-	 * le démon libère alors toutes les ressources GPU de l'invité. */
+	/* Incremented by the kernel on each device reset (VM reboot): the
+	 * daemon then frees all the guest's GPU resources. */
 	nvpv_u32 generation;
 	nvpv_u32 _pad0[5];
 	/* 64 */ nvpv_u32 cmd_head; nvpv_u32 _pad1[15];
@@ -110,14 +110,14 @@ struct nvpv_shm_hdr {
 };
 
 /*
- * Anneau d'événements RM (hôte -> invité), dans la page 0 de BAR2, après
- * l'en-tête. Chaque entrée est l'identifiant de session invitée dont le fd
- * hôte est devenu lisible (événement OS RM en attente). Le démon écrit
- * l'entrée, publie head (release), puis lève NVPV_IRQ_EVENT ; l'invité lit
- * head (acquire), consomme, publie tail (release). Indices libres (u32),
- * position = idx & mask. Anneau plein : l'événement est perdu et drop
- * est incrémenté (l'invité doit alors réveiller toutes ses sessions).
- * Le démon (ré)initialise l'anneau à son démarrage et à chaque reset.
+ * RM event ring (host -> guest), in page 0 of BAR2, after the header.
+ * Each entry is the id of the guest session whose host fd became readable
+ * (pending RM OS event). The daemon writes the entry, publishes head
+ * (release), then raises NVPV_IRQ_EVENT; the guest reads head (acquire),
+ * consumes, publishes tail (release). Free-running indices (u32),
+ * position = idx & mask. Ring full: the event is lost and drop is
+ * incremented (the guest must then wake all its sessions).
+ * The daemon (re)initialises the ring when it starts and on each reset.
  */
 #define NVPV_EVT_MAGIC        0x544e5645u /* "EVNT" */
 #define NVPV_EVT_RING_OFF     0x200u
@@ -149,11 +149,11 @@ NVPV_STATIC_ASSERT(offsetof(struct nvpv_evt_ring, drop) == 16, "nvpv_evt_ring.dr
 NVPV_STATIC_ASSERT(offsetof(struct nvpv_evt_ring, sessions) == 64, "nvpv_evt_ring.sessions");
 
 /*
- * Message (commande ou réponse), 256 octets fixes.
- *  - commande : opcode, seq, ctx (poignée de contexte courant), a[] = arguments
- *  - réponse  : même opcode/seq, status = CUresult, a[] = valeurs de retour
- * Les données volumineuses passent par le tas : a[i] contient alors un
- * décalage relatif au début du tas et a[i+1] une longueur.
+ * Message (command or response), fixed 256 bytes.
+ *  - command:  opcode, seq, ctx (current context handle), a[] = arguments
+ *  - response: same opcode/seq, status = CUresult, a[] = return values
+ * Large data goes through the heap: a[i] is then an offset from the start
+ * of the heap, and a[i+1] a length.
  */
 #define NVPV_MSG_NARGS 29
 struct nvpv_msg {
@@ -165,7 +165,7 @@ struct nvpv_msg {
 	nvpv_u64 a[NVPV_MSG_NARGS];
 };
 
-/* Nombre maximal de paramètres de noyau CUDA renvoyés par GET_FUNCTION. */
+/* Maximum number of CUDA kernel parameters returned by GET_FUNCTION. */
 #define NVPV_MAX_KPARAMS 26
 
 enum nvpv_opcode {
@@ -190,7 +190,7 @@ enum nvpv_opcode {
 	NVPV_OP_MEMCPY_DTOH,        /* a0=heap_off a1=dptr a2=size                */
 	NVPV_OP_LAUNCH_KERNEL,      /* a0=func a1..3=grid a4..6=block a7=shmem
 	                               a8=params_off a9=params_len a10=nparams   */
-	NVPV_OP_MEM_GET_INFO,       /* -> a0=free a1=total (quota appliqué)       */
+	NVPV_OP_MEM_GET_INFO,       /* -> a0=free a1=total (quota applied)        */
 	NVPV_OP_MAX
 };
 

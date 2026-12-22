@@ -1,19 +1,19 @@
-# Makefile du module nv_paravirt_mdev.ko
-#   make            -> compile contre les headers du noyau courant
-#   make KDIR=...   -> autre arbre de headers
+# Makefile of the nv_paravirt_mdev.ko module
+#   make            -> build against the running kernel's headers
+#   make KDIR=...   -> another header tree
 #   make clean
 
 ifneq ($(KERNELRELEASE),)
-# --- Partie Kbuild --------------------------------------------------------
+# --- Kbuild part ----------------------------------------------------------
 obj-m := nv_paravirt_mdev.o
 
-# Noyaux >= 6.19 : VFIO_DEVICE_GET_REGION_INFO passe par .get_region_info_caps.
+# Kernels >= 6.19: VFIO_DEVICE_GET_REGION_INFO goes through .get_region_info_caps.
 ifneq ($(shell grep -s get_region_info_caps $(srctree)/include/linux/vfio.h),)
 ccflags-y += -DNVPV_HAVE_REGION_INFO_CAPS
 endif
 
 else
-# --- Partie utilisateur ---------------------------------------------------
+# --- User part ------------------------------------------------------------
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
 

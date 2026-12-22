@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /*
- * vecadd.c - Premier test de calcul dans la VM : c[i] = a[i] + b[i].
+ * vecadd.c - First compute test in the VM: c[i] = a[i] + b[i].
  *
- * Le noyau GPU est du PTX écrit à la main (pas besoin de nvcc dans
- * l'invité) ; le pilote hôte le compile à la volée pour sm_120 (Blackwell).
+ * The GPU kernel is hand-written PTX (no nvcc needed in the guest);
+ * the host driver compiles it on the fly for sm_120 (Blackwell).
  *
- * Construit deux fois par le Makefile :
- *   vecadd       -> libcuda_nvpv (invité, ou bouclage hôte)
- *   vecadd-host  -> vraie libcuda de l'hôte (-DUSE_REAL_CUDA), référence
+ * Built twice by the Makefile:
+ *   vecadd       -> libcuda_nvpv (guest, or host loopback)
+ *   vecadd-host  -> the host's real libcuda (-DUSE_REAL_CUDA), reference
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,7 +98,7 @@ int main(int argc, char **argv)
 	CHECK(cuDeviceTotalMem(&total, dev));
 	CHECK(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev));
 	CHECK(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev));
-	printf("pilote %d.%d, %d GPU visible(s) : %s, sm_%d%d, %zu MiB disponibles\n",
+	printf("driver %d.%d, %d visible GPU(s): %s, sm_%d%d, %zu MiB available\n",
 	       ver / 1000, (ver % 1000) / 10, count, name, major, minor, total >> 20);
 
 	CHECK(CTX_CREATE(&ctx, 0, dev));
@@ -130,7 +130,7 @@ int main(int argc, char **argv)
 	CHECK(cuModuleUnload(mod));
 	CHECK(cuCtxDestroy(ctx));
 
-	printf("vecadd n=%u : %s (%u erreurs)\n", n, errors ? "ÉCHEC" : "OK", errors);
+	printf("vecadd n=%u: %s (%u errors)\n", n, errors ? "FAILED" : "OK", errors);
 	free(a);
 	free(b);
 	free(c);

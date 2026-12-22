@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * nv_paravirt_mdev.c - Périphérique PCI virtuel de paravirtualisation GPU.
+ * nv_paravirt_mdev.c - Virtual PCI device for GPU paravirtualization.
  *
- * Ce module NE touche PAS au GPU. Il expose à QEMU, via vfio-mdev
- * (vfio_register_emulated_iommu_dev), un périphérique PCI entièrement
- * émulé dont la BAR2 est de la mémoire hôte partagée. Le démon hôte
- * nv_virt_daemon s'attache à la même mémoire via /dev/nvpv et exécute
- * les commandes sur le GPU avec le pilote NVIDIA normal, comme
- * n'importe quel processus CUDA/Vulkan : le bureau hôte n'est pas
- * perturbé et le firmware GSP n'est jamais concerné.
+ * This module does NOT touch the GPU. Through vfio-mdev
+ * (vfio_register_emulated_iommu_dev), it gives QEMU a fully emulated PCI
+ * device whose BAR2 is shared host memory. A host daemon (nv_virt_daemon,
+ * or nv_relay_daemon for the v2 relay) attaches to the same memory through
+ * /dev/nvpv and runs the commands on the GPU with the normal NVIDIA
+ * driver, like any CUDA/Vulkan process: the host desktop is not disturbed
+ * and the GSP firmware is never involved.
  *
- *  QEMU (vfio-pci sysfsdev=...)        nv_virt_daemon
- *     |  config / BAR0 (piégés)            |  /dev/nvpv : ioctl + mmap
- *     |  BAR2 (mmap -> memslot KVM)        |
+ *  QEMU (vfio-pci sysfsdev=...)        host daemon
+ *     |  config / BAR0 (trapped)           |  /dev/nvpv: ioctl + mmap
+ *     |  BAR2 (mmap -> KVM memslot)        |
  *     v                                    v
- *  +---------------- nvpv_state (par instance mdev) ----------------+
- *  |  regs BAR0  | shm (vmalloc_user) | msi_trigger | doorbell_ctx  |
+ *  +---------------- nvpv_state (one per mdev instance) ------------+
+ *  |  BAR0 regs  | shm (vmalloc_user) | msi_trigger | doorbell_ctx  |
  *  +----------------------------------------------------------------+
  *
- * Signalisation :
- *   invité écrit BAR0.DOORBELL -> vfio write -> eventfd_signal(doorbell)
- *   démon  ioctl RAISE_IRQ     -> eventfd_signal(msi_trigger) -> irqfd KVM
+ * Signalling:
+ *   guest writes BAR0.DOORBELL -> vfio write -> eventfd_signal(doorbell)
+ *   daemon ioctl RAISE_IRQ     -> eventfd_signal(msi_trigger) -> KVM irqfd
  *
- * Modèle inspiré de samples/vfio-mdev/{mtty,mbochs}.c du noyau.
+ * Modelled on the kernel's samples/vfio-mdev/{mtty,mbochs}.c.
  */
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
@@ -56,18 +56,18 @@
 #define NVPV_DRV_NAME   "nv_paravirt_mdev"
 #define NVPV_CLASS_NAME "nv_paravirt"
 
-/* Décodage des offsets de région VFIO, comme vfio-pci et les samples. */
+/* VFIO region offset decoding, as in vfio-pci and the samples. */
 #define NVPV_OFFSET_SHIFT        40
 #define NVPV_OFFSET_TO_INDEX(off) ((off) >> NVPV_OFFSET_SHIFT)
 #define NVPV_INDEX_TO_OFFSET(idx) ((u64)(idx) << NVPV_OFFSET_SHIFT)
 #define NVPV_OFFSET_MASK          ((1ULL << NVPV_OFFSET_SHIFT) - 1)
 
-#define NVPV_CONFIG_SIZE  PCI_CFG_SPACE_SIZE  /* 256 octets */
+#define NVPV_CONFIG_SIZE  PCI_CFG_SPACE_SIZE  /* 256 bytes */
 #define NVPV_MSI_CAP_OFF  0x40
 
 static unsigned int shm_mb = 64;
 module_param(shm_mb, uint, 0444);
-MODULE_PARM_DESC(shm_mb, "Taille de BAR2 (mémoire partagée) en MiB, puissance de 2, 4..1024 (défaut 64)");
+MODULE_PARM_DESC(shm_mb, "Size of BAR2 (shared memory) in MiB, power of 2, 4..1024 (default 64)");
 
 static unsigned int window_mb = 8192;
 module_param(window_mb, uint, 0444);
@@ -75,20 +75,20 @@ MODULE_PARM_DESC(window_mb, "Size of BAR4 (v2 relay mmap window) in MiB, power o
 
 static unsigned int max_instances = 4;
 module_param(max_instances, uint, 0444);
-MODULE_PARM_DESC(max_instances, "Nombre maximal d'instances mdev (défaut 4)");
+MODULE_PARM_DESC(max_instances, "Maximum number of mdev instances (default 4)");
 
-/* ------------------------------------------------------------------ état */
+/* ----------------------------------------------------------------- state */
 
 struct nvpv_state {
-	struct vfio_device vdev;        /* doit rester en tête pour vfio_alloc_device */
+	struct vfio_device vdev;        /* must stay first for vfio_alloc_device */
 	struct mdev_device *mdev;
 	struct list_head node;          /* nvpv_list */
 
 	struct mutex ops_lock;          /* config, regs, irq setup */
 	u8 config[NVPV_CONFIG_SIZE];
-	u32 bar_mask[PCI_STD_NUM_BARS]; /* masques de dimensionnement BAR */
+	u32 bar_mask[PCI_STD_NUM_BARS]; /* BAR sizing masks */
 
-	void *shm;                      /* vmalloc_user, zéroé */
+	void *shm;                      /* vmalloc_user, zeroed */
 	u64 shm_size;
 
 	u32 irq_status;
@@ -101,9 +101,9 @@ struct nvpv_state {
 	struct xarray win;              /* page index -> struct nvpv_wpage */
 	struct page *scratch;           /* mapped where nothing is exported */
 
-	spinlock_t sig_lock;            /* protège les deux eventfd ci-dessous */
-	struct eventfd_ctx *msi_trigger;   /* fourni par QEMU (VFIO_DEVICE_SET_IRQS) */
-	struct eventfd_ctx *doorbell_ctx;  /* fourni par le démon */
+	spinlock_t sig_lock;            /* protects the two eventfds below */
+	struct eventfd_ctx *msi_trigger;   /* provided by QEMU (VFIO_DEVICE_SET_IRQS) */
+	struct eventfd_ctx *doorbell_ctx;  /* provided by the daemon */
 	bool daemon_attached;
 };
 
@@ -117,7 +117,7 @@ static struct nvpv_state *vdev_to_state(struct vfio_device *vdev)
 	return container_of(vdev, struct nvpv_state, vdev);
 }
 
-/* --------------------------------------------------------- mémoire partagée */
+/* ------------------------------------------------------------ shared memory */
 
 static void nvpv_shm_init_header(struct nvpv_state *st, bool bump_generation)
 {
@@ -136,25 +136,25 @@ static void nvpv_shm_init_header(struct nvpv_state *st, bool bump_generation)
 	WRITE_ONCE(h->cmd_tail, 0);
 	WRITE_ONCE(h->rsp_head, 0);
 	WRITE_ONCE(h->rsp_tail, 0);
-	/* La génération est publiée en dernier : le démon la lit en premier. */
+	/* The generation is published last: the daemon reads it first. */
 	smp_wmb();
 	WRITE_ONCE(h->generation, bump_generation ? gen + 1 : gen);
 }
 
 /*
- * Gestionnaire de faute partagé par les deux mmap (QEMU via vfio, démon
- * via /dev/nvpv). On insère les pages vmalloc réelles : ce sont des pages
- * normales avec struct page, donc KVM (GUP) peut les placer dans un
- * memslot et cuMemHostRegister() peut les épingler côté démon.
+ * Fault handler shared by both mmaps (QEMU through vfio, daemon through
+ * /dev/nvpv). We insert the actual vmalloc pages: they are normal pages
+ * with a struct page, so KVM (GUP) can put them in a memslot and
+ * cuMemHostRegister() can pin them on the daemon side.
  *
- * vm_private_data pointe sur l'état ; vm_pgoff - pgoff de base de la
- * région donne la page dans shm. La base est rangée dans les bits hauts
- * via nvpv_vma_base_pgoff().
+ * vm_private_data points to the state; vm_pgoff minus the region's base
+ * pgoff gives the page in shm. The base is kept in the high bits, through
+ * nvpv_vma_base_pgoff().
  */
 static unsigned long nvpv_vma_base_pgoff(struct vm_area_struct *vma)
 {
-	/* Pour vfio, les bits hauts encodent l'index de région ; pour /dev/nvpv
-	 * l'offset est directement dans shm. On ne garde que la partie basse. */
+	/* For vfio, the high bits encode the region index; for /dev/nvpv the
+	 * offset is directly in shm. Only the low part is kept. */
 	return vma->vm_pgoff & (NVPV_OFFSET_MASK >> PAGE_SHIFT);
 }
 
@@ -198,7 +198,7 @@ static int nvpv_mmap_shm(struct nvpv_state *st, struct vm_area_struct *vma)
 	return 0;
 }
 
-/* --------------------------------------------- fenêtre BAR4 (relais v2) */
+/* ----------------------------------------------- BAR4 window (v2 relay) */
 
 struct nvpv_wpage {
 	unsigned long pfn;
@@ -393,7 +393,7 @@ static const struct vm_operations_struct nvpv_win_vm_ops = {
 	.fault = nvpv_win_fault,
 };
 
-/* ------------------------------------------------------ espace de config */
+/* ---------------------------------------------------------- config space */
 
 static void put_le16(u8 *p, u16 v) { p[0] = v & 0xff; p[1] = v >> 8; }
 static void put_le32(u8 *p, u32 v) { put_le16(p, v & 0xffff); put_le16(p + 2, v >> 16); }
@@ -417,12 +417,12 @@ static void nvpv_config_init(struct nvpv_state *st)
 	put_le16(c + PCI_SUBSYSTEM_VENDOR_ID, NVPV_PCI_VENDOR_ID);
 	put_le16(c + PCI_SUBSYSTEM_ID, NVPV_PCI_DEVICE_ID);
 
-	/* BAR0 : 32 bits, MMIO non préfetchable, 4 KiB. */
+	/* BAR0: 32-bit, non-prefetchable MMIO, 4 KiB. */
 	put_le32(c + PCI_BASE_ADDRESS_0, PCI_BASE_ADDRESS_SPACE_MEMORY |
 					 PCI_BASE_ADDRESS_MEM_TYPE_32);
 	st->bar_mask[0] = ~(NVPV_BAR0_SIZE - 1);
 
-	/* BAR2/3 : 64 bits, préfetchable, shm_size. */
+	/* BAR2/3: 64-bit, prefetchable, shm_size. */
 	put_le32(c + PCI_BASE_ADDRESS_2, PCI_BASE_ADDRESS_SPACE_MEMORY |
 					 PCI_BASE_ADDRESS_MEM_TYPE_64 |
 					 PCI_BASE_ADDRESS_MEM_PREFETCH);
@@ -430,7 +430,7 @@ static void nvpv_config_init(struct nvpv_state *st)
 	st->bar_mask[2] = ~((u32)st->shm_size - 1);
 	st->bar_mask[3] = ~(u32)((st->shm_size - 1) >> 32);
 
-	/* BAR4/5 : 64 bits, préfetchable, fenêtre mmap du relais v2. */
+	/* BAR4/5: 64-bit, prefetchable, mmap window of the v2 relay. */
 	if (st->win_size) {
 		put_le32(c + PCI_BASE_ADDRESS_4, PCI_BASE_ADDRESS_SPACE_MEMORY |
 						 PCI_BASE_ADDRESS_MEM_TYPE_64 |
@@ -440,18 +440,18 @@ static void nvpv_config_init(struct nvpv_state *st)
 		st->bar_mask[5] = ~(u32)((st->win_size - 1) >> 32);
 	}
 
-	/* Pas d'INTx : seul MSI (1 vecteur) est proposé. */
+	/* No INTx: only MSI (1 vector) is offered. */
 	c[PCI_INTERRUPT_PIN] = 0;
 
-	/* Capacité MSI 64 bits, un vecteur, sans masquage. */
+	/* 64-bit MSI capability, one vector, no masking. */
 	c[PCI_CAPABILITY_LIST] = NVPV_MSI_CAP_OFF;
 	c[NVPV_MSI_CAP_OFF + PCI_CAP_LIST_ID] = PCI_CAP_ID_MSI;
 	c[NVPV_MSI_CAP_OFF + PCI_CAP_LIST_NEXT] = 0;
 	put_le16(c + NVPV_MSI_CAP_OFF + PCI_MSI_FLAGS, PCI_MSI_FLAGS_64BIT);
 }
 
-/* Écriture dans l'espace de config ; QEMU virtualise lui-même BAR et MSI,
- * mais on reste correct pour tout client vfio. */
+/* Write to config space; QEMU virtualises BARs and MSI itself, but we stay
+ * correct for any vfio client. */
 static void nvpv_config_write(struct nvpv_state *st, u32 off, const u8 *buf, size_t n)
 {
 	u8 *c = st->config;
@@ -463,10 +463,10 @@ static void nvpv_config_write(struct nvpv_state *st, u32 off, const u8 *buf, siz
 		u32 flags = get_le32(c + off) & ((bar == 3 || bar == 5) ? 0 : 0xf);
 
 		if (!st->bar_mask[bar]) {
-			put_le32(c + off, 0);   /* BAR non implémentée */
+			put_le32(c + off, 0);   /* BAR not implemented */
 			return;
 		}
-		/* Une écriture de 0xffffffff renvoie le masque (sizing). */
+		/* A write of 0xffffffff returns the mask (sizing). */
 		put_le32(c + off, (val & st->bar_mask[bar]) | flags);
 		return;
 	}
@@ -481,7 +481,7 @@ static void nvpv_config_write(struct nvpv_state *st, u32 off, const u8 *buf, siz
 		return;
 	}
 
-	/* Registres MSI (après l'en-tête de capacité de 2 octets). */
+	/* MSI registers (after the 2-byte capability header). */
 	if (off >= NVPV_MSI_CAP_OFF + PCI_MSI_FLAGS &&
 	    off + n <= NVPV_MSI_CAP_OFF + PCI_MSI_DATA_64 + 2) {
 		u16 flags;
@@ -489,12 +489,12 @@ static void nvpv_config_write(struct nvpv_state *st, u32 off, const u8 *buf, siz
 		memcpy(c + off, buf, n);
 		flags = c[NVPV_MSI_CAP_OFF + PCI_MSI_FLAGS] |
 			c[NVPV_MSI_CAP_OFF + PCI_MSI_FLAGS + 1] << 8;
-		/* Seuls Enable et Multiple Message Enable=0 sont modifiables. */
+		/* Only Enable and Multiple Message Enable=0 can be changed. */
 		flags = (flags & PCI_MSI_FLAGS_ENABLE) | PCI_MSI_FLAGS_64BIT;
 		put_le16(c + NVPV_MSI_CAP_OFF + PCI_MSI_FLAGS, flags);
 		return;
 	}
-	/* Tout le reste est en lecture seule : ignoré. */
+	/* Everything else is read-only: ignored. */
 }
 
 /* ------------------------------------------------------------------ BAR0 */
@@ -581,7 +581,7 @@ static ssize_t nvpv_rw(struct nvpv_state *st, char __user *ubuf, size_t count,
 	case VFIO_PCI_BAR0_REGION_INDEX:
 		if (off >= NVPV_BAR0_SIZE)
 			return -EINVAL;
-		/* Registres 32 bits alignés ; un accès 64 bits est découpé. */
+		/* Aligned 32-bit registers; a 64-bit access is split. */
 		n = min_t(size_t, count, 4 - (off & 3));
 		n = min_t(size_t, n, NVPV_BAR0_SIZE - off);
 		if (is_write) {
@@ -600,7 +600,7 @@ static ssize_t nvpv_rw(struct nvpv_state *st, char __user *ubuf, size_t count,
 		break;
 
 	case VFIO_PCI_BAR2_REGION_INDEX:
-		/* Chemin lent (mmap désactivé ou accès hors memslot). */
+		/* Slow path (mmap disabled, or access outside the memslot). */
 		if (off >= st->shm_size)
 			return -EINVAL;
 		n = min_t(u64, count, st->shm_size - off);
@@ -687,7 +687,7 @@ static int nvpv_vfio_mmap(struct vfio_device *vdev, struct vm_area_struct *vma)
 	return nvpv_mmap_shm(st, vma);
 }
 
-/* ------------------------------------------------------- infos régions */
+/* --------------------------------------------------------- region info */
 
 static int nvpv_fill_region_info(struct nvpv_state *st, struct vfio_region_info *info)
 {
@@ -775,9 +775,9 @@ static int nvpv_set_irqs(struct nvpv_state *st, unsigned long arg)
 	switch (hdr.flags & VFIO_IRQ_SET_DATA_TYPE_MASK) {
 	case VFIO_IRQ_SET_DATA_NONE:
 		if (hdr.count == 0)
-			ret = nvpv_set_msi_trigger(st, -1);   /* désactivation */
+			ret = nvpv_set_msi_trigger(st, -1);   /* disable */
 		else
-			nvpv_signal_guest(st, 0);             /* déclenchement de test */
+			nvpv_signal_guest(st, 0);             /* test trigger */
 		break;
 	case VFIO_IRQ_SET_DATA_EVENTFD: {
 		s32 fd;
@@ -832,7 +832,7 @@ static long nvpv_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned long
 	}
 
 	case VFIO_DEVICE_GET_REGION_INFO: {
-		/* Chemin des noyaux sans .get_region_info_caps (avant 6.19). */
+		/* Path for kernels without .get_region_info_caps (before 6.19). */
 		struct vfio_region_info info;
 		int ret;
 
@@ -875,7 +875,7 @@ static long nvpv_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned long
 	return -ENOTTY;
 }
 
-/* -------------------------------------------- cycle de vie vfio_device */
+/* ---------------------------------------------- vfio_device life cycle */
 
 static int nvpv_init_dev(struct vfio_device *vdev)
 {
@@ -887,7 +887,7 @@ static int nvpv_init_dev(struct vfio_device *vdev)
 	INIT_LIST_HEAD(&st->node);
 
 	st->shm_size = (u64)shm_mb << 20;
-	st->shm = vmalloc_user(st->shm_size);   /* zéroé, aligné page */
+	st->shm = vmalloc_user(st->shm_size);   /* zeroed, page-aligned */
 	if (!st->shm)
 		return -ENOMEM;
 
@@ -915,7 +915,7 @@ static void nvpv_release_dev(struct vfio_device *vdev)
 {
 	struct nvpv_state *st = vdev_to_state(vdev);
 
-	/* Appelé au dernier vfio_put_device : plus aucun mmap ni fd. */
+	/* Called on the last vfio_put_device: no mmap or fd left. */
 	if (st->doorbell_ctx)
 		eventfd_ctx_put(st->doorbell_ctx);
 	if (st->msi_trigger)
@@ -958,14 +958,14 @@ static const struct vfio_device_ops nvpv_vfio_ops = {
 	.get_region_info_caps = nvpv_get_region_info_caps,
 #endif
 	.mmap           = nvpv_vfio_mmap,
-	/* Aucun DMA vers la RAM invitée : l'iommu émulée suffit. */
+	/* No DMA to guest RAM: the emulated iommu is enough. */
 	.bind_iommufd   = vfio_iommufd_emulated_bind,
 	.unbind_iommufd = vfio_iommufd_emulated_unbind,
 	.attach_ioas    = vfio_iommufd_emulated_attach_ioas,
 	.detach_ioas    = vfio_iommufd_emulated_detach_ioas,
 };
 
-/* --------------------------------------------------------- pilote mdev */
+/* --------------------------------------------------------- mdev driver */
 
 static int nvpv_probe(struct mdev_device *mdev)
 {
@@ -987,7 +987,7 @@ static int nvpv_probe(struct mdev_device *mdev)
 	list_add_tail(&st->node, &nvpv_list);
 	mutex_unlock(&nvpv_list_lock);
 
-	dev_info(&mdev->dev, "instance créée, BAR2 = %llu MiB\n", st->shm_size >> 20);
+	dev_info(&mdev->dev, "instance created, BAR2 = %llu MiB\n", st->shm_size >> 20);
 	return 0;
 }
 
@@ -1000,18 +1000,18 @@ static void nvpv_remove(struct mdev_device *mdev)
 	mutex_unlock(&nvpv_list_lock);
 
 	vfio_unregister_group_dev(&st->vdev);
-	/* Si le démon est encore attaché, il garde une référence : la mémoire
-	 * ne sera libérée qu'à la fermeture de son fd. */
+	/* If the daemon is still attached, it holds a reference: the memory is
+	 * only freed when its fd is closed. */
 	vfio_put_device(&st->vdev);
 }
 
 static ssize_t nvpv_show_description(struct mdev_type *mtype, char *buf)
 {
-	return sysfs_emit(buf, "GPU paravirtualisé NVPV, BAR2 partagée %u MiB\n", shm_mb);
+	return sysfs_emit(buf, "NVPV paravirtualized GPU, shared BAR2 %u MiB\n", shm_mb);
 }
 
 static struct mdev_type nvpv_type = {
-	.sysfs_name  = "1",          /* type complet : <parent>-1 */
+	.sysfs_name  = "1",          /* full type: <parent>-1 */
 	.pretty_name = "nvpv-shm",
 };
 static struct mdev_type *nvpv_types[] = { &nvpv_type };
@@ -1028,11 +1028,11 @@ static struct mdev_driver nvpv_mdev_driver = {
 	.show_description = nvpv_show_description,
 };
 
-/* ------------------------------------- /dev/nvpv : interface du démon */
+/* ---------------------------------------- /dev/nvpv: daemon interface */
 
 struct nvpv_ctl {
 	struct mutex lock;
-	struct nvpv_state *st;   /* référence tenue via get_device() */
+	struct nvpv_state *st;   /* reference held through get_device() */
 };
 
 static int nvpv_ctl_open(struct inode *inode, struct file *f)
@@ -1096,7 +1096,7 @@ static int nvpv_ctl_attach(struct nvpv_ctl *ctl, void __user *uarg)
 	}
 	if (found) {
 		if (READ_ONCE(found->daemon_attached)) {
-			found = ERR_PTR(-EBUSY);       /* un seul démon par instance */
+			found = ERR_PTR(-EBUSY);       /* only one daemon per instance */
 		} else {
 			get_device(&found->vdev.device);
 			WRITE_ONCE(found->daemon_attached, true);
@@ -1241,7 +1241,7 @@ static struct miscdevice nvpv_misc = {
 	.mode  = 0600,
 };
 
-/* ------------------------------------------- périphérique parent mdev */
+/* ------------------------------------------------- mdev parent device */
 
 static const struct class nvpv_class = {
 	.name = NVPV_CLASS_NAME,
@@ -1252,7 +1252,7 @@ static struct mdev_parent nvpv_parent;
 
 static void nvpv_parent_release(struct device *dev)
 {
-	/* Statique : rien à libérer. */
+	/* Static: nothing to free. */
 }
 
 static int __init nvpv_init(void)
@@ -1264,7 +1264,7 @@ static int __init nvpv_init(void)
 		return -EINVAL;
 	}
 	if (shm_mb < 4 || shm_mb > 1024 || !is_power_of_2(shm_mb)) {
-		pr_err("shm_mb=%u invalide (puissance de 2 entre 4 et 1024)\n", shm_mb);
+		pr_err("shm_mb=%u invalid (power of 2 between 4 and 1024)\n", shm_mb);
 		return -EINVAL;
 	}
 	nvpv_mdev_driver.max_instances = max_instances;
@@ -1296,8 +1296,8 @@ static int __init nvpv_init(void)
 	if (ret)
 		goto err_parent;
 
-	/* Le nom du type est "<nom du parent>-1", choisi par le cœur mdev. */
-	pr_info("chargé : types dans /sys/class/%s/%s/mdev_supported_types/, contrôle /dev/%s\n",
+	/* The type is named "<parent name>-1" by the mdev core. */
+	pr_info("loaded: types in /sys/class/%s/%s/mdev_supported_types/, control /dev/%s\n",
 		NVPV_CLASS_NAME, NVPV_DRV_NAME, NVPV_CTL_NAME);
 	return 0;
 
@@ -1326,5 +1326,5 @@ module_init(nvpv_init);
 module_exit(nvpv_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Périphérique PCI virtuel vfio-mdev pour paravirtualisation GPU (API remoting)");
+MODULE_DESCRIPTION("Virtual PCI device (vfio-mdev) for GPU paravirtualization");
 MODULE_AUTHOR("nvpv");

@@ -1,6 +1,6 @@
-# Makefile côté invité (aucune dépendance NVIDIA requise dans la VM)
-#   make            -> libcuda.so.1 (paravirtualisée) + vecadd
-#   make host-ref   -> vecadd-host lié à la vraie libcuda (sur l'hôte uniquement)
+# Guest Makefile (no NVIDIA dependency needed in the VM)
+#   make            -> libcuda.so.1 (paravirtualized) + vecadd
+#   make host-ref   -> vecadd-host linked to the real libcuda (host only)
 CC      ?= gcc
 CFLAGS  ?= -O2 -g
 CFLAGS  += -std=gnu11 -Wall -Wextra -Werror
@@ -8,7 +8,7 @@ CUDA_HOME ?= /usr/local/cuda
 
 all: libcuda.so.1 vecadd
 
-# Soname identique au pilote NVIDIA : un binaire lié à -lcuda la charge.
+# Same soname as the NVIDIA driver: a binary linked with -lcuda loads it.
 libcuda.so.1: libcuda_nvpv.c nvpv_cuda.h ../include/nvpv_proto.h
 	$(CC) $(CFLAGS) -fPIC -shared -fvisibility=hidden -Wl,-soname,libcuda.so.1 \
 		-o $@ $< -lpthread
